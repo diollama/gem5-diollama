@@ -1023,6 +1023,11 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
             completed_inst = completed_mem_inst;
         }
         completed_mem_issue = completed_inst;
+    } else if (!FullSystem && inst->isInst() &&
+               inst->staticInst->isSyscall() && lsq.hasBufferedStores()) {
+        // SE syscalls access memory outside the pipeline. Publish older
+        // stores before a syscall can observe memory or wake another hart.
+        completed_inst = false;
     } else if (inst->isInst() && inst->staticInst->isFullMemBarrier() &&
         !lsq.canPushIntoStoreBuffer())
     {

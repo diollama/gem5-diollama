@@ -680,6 +680,8 @@ class LSQ : public Named
     /** Must check this before trying to insert into the store buffer */
     bool canPushIntoStoreBuffer() const { return storeBuffer.canInsert(); }
 
+    bool hasBufferedStores() const { return !storeBuffer.isDrained(); }
+
     /** A store has been committed, please move it to the store buffer */
     void sendStoreToStoreBuffer(LSQRequestPtr request);
 
