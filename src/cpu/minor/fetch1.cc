@@ -75,6 +75,7 @@ Fetch1::Fetch1(const std::string &name_,
     maxLineWidth(params.fetch1LineWidth),
     fetchLimit(params.fetch1FetchLimit),
     redirectUnderMiss(params.fetch1RedirectUnderMiss),
+    rocketFetch(params.executeRocketMemory),
     fetchInfo(params.numThreads),
     threadPriority(0),
     requests(name_ + ".requests", "lines", params.fetch1FetchLimit),
@@ -662,6 +663,21 @@ Fetch1::evaluate()
         }
     }
 
+    // Frontend.scala:102-125: consecutive fetch packets can overlap.
+    // A redirect into the final packet leaves no further packet in
+    // this line. Recycle its completed slot before selecting the next
+    // lookup, without adding another whole-line request or MSHR.
+    if (rocketFetch && !transfers.empty()) {
+        auto head = transfers.front();
+        if (head->isComplete() && !head->isDiscardable() &&
+            head->fault == NoFault &&
+            head->pc + 4 >= head->request->getVaddr() +
+                head->request->getSize()) {
+            processResponse(head, line_out);
+            popAndDiscard(transfers);
+        }
+    }
+
     if (numInFlightFetches() < fetchLimit) {
         ThreadID fetch_tid = getScheduledThread();
 
@@ -684,7 +700,7 @@ Fetch1::evaluate()
 
     /* As we've thrown away early lines, if there is a line, it must
      *  be from the right stream */
-    if (!transfers.empty() &&
+    if (line_out.isBubble() && !transfers.empty() &&
         transfers.front()->isComplete())
     {
         Fetch1::FetchRequestPtr response = transfers.front();

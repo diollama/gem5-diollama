@@ -224,6 +224,7 @@ class Fetch1 : public Named
     /** Maximum number of fetches allowed in flight (in queues or memory) */
     unsigned int fetchLimit;
     const bool redirectUnderMiss;
+    const bool rocketFetch;
     // Still owned by the port; no transfer or Fetch2 reservation.
     FetchRequestPtr discardedRefill = nullptr;
 
