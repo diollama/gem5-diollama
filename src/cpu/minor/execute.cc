@@ -79,6 +79,7 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
       setTraceTimeOnCommit(params.executeSetTraceTimeOnCommit),
       setTraceTimeOnIssue(params.executeSetTraceTimeOnIssue),
       allowEarlyMemIssue(params.executeAllowEarlyMemoryIssue),
+      rocketMemory(params.executeRocketMemory),
       noCostFUIndex(fuDescriptions.funcUnits.size() + 1),
       lsq(name_ + ".lsq", name_ + ".dcache_port", cpu_, *this,
           params.executeMaxAccessesInMemory, params.executeMemoryWidth,
@@ -215,6 +216,44 @@ Execute::popInput(ThreadID tid)
     executeInfo[tid].inputIndex = 0;
 }
 
+bool
+Execute::rocketCounterRead(const MinorDynInstPtr &inst) const
+{
+    if (!rocketMemory || !inst->isNoCostInst())
+        return false;
+
+    // RocketCore.id_csr_ren: CSRRS/CSRRC (including immediate forms)
+    // with rs1/uimm zero. CSRRW always writes, even with a zero source.
+    const uint32_t word = inst->staticInst->getEMI();
+    const unsigned csr = word >> 20;
+    return (word & 0x000fa07f) == 0x2073 &&
+        ((csr >= 0xc00 && csr <= 0xc02) ||
+         (csr >= 0xc80 && csr <= 0xc82));
+}
+
+static uint32_t
+counterDest(const StaticInstPtr &inst)
+{
+    return (1U << ((inst->getEMI() >> 7) & 31)) & ~1U;
+}
+
+static bool
+counterHazard(const StaticInstPtr &inst, uint32_t pending)
+{
+    // RocketCore.hazard_targets includes both RAW and WAW.
+    auto busy = [pending](const RegId &reg) {
+        return reg.classValue() == IntRegClass && reg.index() < 32 &&
+            (pending & (1U << reg.index()));
+    };
+    for (int i = 0; i < inst->numSrcRegs(); ++i)
+        if (busy(inst->srcRegIdx(i)))
+            return true;
+    for (int i = 0; i < inst->numDestRegs(); ++i)
+        if (busy(inst->destRegIdx(i)))
+            return true;
+    return false;
+}
+
 void
 Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
 {
@@ -227,7 +266,7 @@ Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
     bool force_branch = thread->status() != ThreadContext::Suspended &&
         !inst->isFault() &&
         inst->isLastOpInInst() &&
-        (inst->staticInst->isSerializeAfter() ||
+        ((inst->staticInst->isSerializeAfter() && !rocketCounterRead(inst)) ||
          inst->staticInst->isSquashAfter());
 
     DPRINTF(Branch, "tryToBranch before: %s after: %s%s\n",
@@ -591,6 +630,9 @@ Execute::issue(ThreadID thread_id)
                 *inst, thread.streamSeqNum);
             issued = true;
             discarded = true;
+        } else if (thread.pendingCounters && inst->isInst() &&
+                   counterHazard(inst->staticInst, thread.pendingCounters)) {
+            break;
         } else {
             /* Try and issue an instruction into an FU, assume we didn't and
              * fix that in the loop */
@@ -622,10 +664,16 @@ Execute::issue(ThreadID thread_id)
                      *  this instruction to get to the end of its FU */
                     cpu.activityRecorder->activity();
 
-                    /* Mark the destinations for this instruction as
-                     *  busy */
-                    scoreboard[thread_id].markupInstDests(inst, cpu.curCycle() +
-                        Cycles(0), cpu.getContext(thread_id), false);
+                    // CSR.R uses the scalar WB slot three cycles after ID.
+                    // Keep the FU-less path; only its result is interlocked.
+                    const bool counter = rocketCounterRead(inst);
+                    if (counter) {
+                        inst->minimumCommitCycle = cpu.curCycle() + Cycles(3);
+                        thread.pendingCounters |= counterDest(inst->staticInst);
+                    }
+                    scoreboard[thread_id].markupInstDests(inst,
+                        counter ? inst->minimumCommitCycle : cpu.curCycle(),
+                        cpu.getContext(thread_id), false);
 
                     DPRINTF(MinorExecute, "Issuing %s to %d\n", inst->id, noCostFUIndex);
                     inst->fuIndex = noCostFUIndex;
@@ -1464,11 +1512,14 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
             }
 
             scoreboard[thread_id].clearInstDests(inst, inst->isMemRef());
+            if (rocketCounterRead(inst))
+                ex_info.pendingCounters &= ~counterDest(inst->staticInst);
         }
 
         /* Handle per-cycle instruction counting */
         if (committed_inst) {
-            bool is_no_cost_inst = inst->isNoCostInst();
+            bool is_no_cost_inst = inst->isNoCostInst() &&
+                !rocketCounterRead(inst);
 
             /* Don't show no cost instructions as having taken a commit
              *  slot */

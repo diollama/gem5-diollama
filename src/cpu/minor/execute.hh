@@ -114,6 +114,10 @@ class Execute : public Named
      *  of the in flight insts queue if their dependencies are met */
     bool allowEarlyMemIssue;
 
+    const bool rocketMemory;
+
+    bool rocketCounterRead(const MinorDynInstPtr &inst) const;
+
     /** The FU index of the non-existent costless FU for instructions
      *  which pass the MinorDynInst::isNoCostInst test */
     unsigned int noCostFUIndex;
@@ -175,6 +179,9 @@ class Execute : public Named
 
         /** Memory ref instructions still in the FUs */
         Queue<QueuedInst, ReportTraitsAdaptor<QueuedInst> > *inFUMemInsts;
+
+        /** Rocket cannot bypass counter results in EX or MEM. */
+        uint32_t pendingCounters = 0;
 
         /** Index that we've completed upto in getInput data.  We can say we're
          *  popInput when this equals getInput()->width() */

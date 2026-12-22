@@ -401,6 +401,9 @@ class BaseMinorCPU(BaseCPU):
         "Width (and snap) in bytes of the data memory interface. (0 mean use"
         " the system cacheLineSize)",
     )
+    executeRocketMemory = Param.Bool(
+        False, "Pipeline Rocket data requests and replay pending-store RAWs"
+    )
     executeMaxAccessesInMemory = Param.Unsigned(
         2,
         "Maximum number of concurrent accesses allowed to the memory system"
