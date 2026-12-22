@@ -54,6 +54,7 @@
 #include "debug/MinorMem.hh"
 #include "debug/MinorTrace.hh"
 #include "debug/PCEvent.hh"
+#include "sim/system.hh"
 
 namespace gem5
 {
@@ -197,6 +198,8 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
 const ForwardInstData *
 Execute::getInput(ThreadID tid)
 {
+    if (!executeInfo[tid].replay.empty())
+        return &executeInfo[tid].replay.front();
     /* Get a line from the inputBuffer to work with */
     if (!inputBuffer[tid].empty()) {
         const ForwardInstData &head = inputBuffer[tid].front();
@@ -210,7 +213,9 @@ Execute::getInput(ThreadID tid)
 void
 Execute::popInput(ThreadID tid)
 {
-    if (!inputBuffer[tid].empty())
+    if (!executeInfo[tid].replay.empty())
+        executeInfo[tid].replay.pop_front();
+    else if (!inputBuffer[tid].empty())
         inputBuffer[tid].pop();
 
     executeInfo[tid].inputIndex = 0;
@@ -589,7 +594,7 @@ Execute::issue(ThreadID thread_id)
     ExecuteThreadInfo &thread = executeInfo[thread_id];
 
     /* Early termination if we have no instructions */
-    if (!insts_in)
+    if (!insts_in || cpu.curCycle() < thread.redirectUntil)
         return 0;
 
     /* Start from the first FU */
@@ -609,6 +614,11 @@ Execute::issue(ThreadID thread_id)
 
     do {
         MinorDynInstPtr inst = insts_in->insts[thread.inputIndex];
+        if (rocketMemory && !inst->isBubble()) {
+            // Replay inserts new attempts ahead of already decoded work.
+            inst->id.execSeqNum = std::max(inst->id.execSeqNum,
+                                           thread.lastIssued + 1);
+        }
         Fault fault = inst->fault;
         bool discarded = false;
         bool issued_mem_ref = false;
@@ -630,6 +640,13 @@ Execute::issue(ThreadID thread_id)
                 *inst, thread.streamSeqNum);
             issued = true;
             discarded = true;
+        } else if (lsq.rawPending(thread_id) &&
+                   (thread.killed.size() >= 2 || inst->isNoCostInst() ||
+                    inst->isFault() || inst->staticInst->isFullMemBarrier())) {
+            break;
+        } else if (rocketMemory && lsq.waitingForGrant() &&
+                   inst->isMemRef()) {
+            break;
         } else if (thread.pendingCounters && inst->isInst() &&
                    counterHazard(inst->staticInst, thread.pendingCounters)) {
             break;
@@ -725,6 +742,14 @@ Execute::issue(ThreadID thread_id)
                     {
                         DPRINTF(MinorExecute, "Can't issue inst: %s yet\n",
                             *inst);
+                    } else if (lsq.rawPending(thread_id)) {
+                        // ID can still fire before WB redirects. S1 nack
+                        // kills this slot before EX can touch the D$.
+                        DPRINTF(MinorExecute, "Issuing inst: %s killed by "
+                            "pending RAW\n", *inst);
+                        thread.killed.emplace_back(1, thread_id);
+                        thread.killed.back().insts[0] = inst;
+                        issued = true;
                     } else {
                         /* Can insert the instruction into this FU */
                         DPRINTF(MinorExecute, "Issuing inst: %s"
@@ -841,6 +866,8 @@ Execute::issue(ThreadID thread_id)
         }
 
         if (issued) {
+            if (rocketMemory && !inst->isBubble())
+                thread.lastIssued = inst->id.execSeqNum;
             /* Generate MinorTrace's MinorInst lines.  Do this at commit
              *  to allow better instruction annotation? */
             if (debug::MinorTrace && !inst->isBubble()) {
@@ -1071,6 +1098,13 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
             completed_inst = completed_mem_inst;
         }
         completed_mem_issue = completed_inst;
+    } else if (rocketMemory && FullSystem && inst->isNoCostInst() &&
+               uint32_t(inst->staticInst->getEMI()) == 0x00100073 &&
+               thread->getSystemPtr()->workload->getSemihosting() &&
+               lsq.hasBufferedStores()) {
+        // RISC-V semihosting EBREAK reads guest memory through a functional
+        // port proxy, which cannot see stores still buffered by Minor.
+        completed_inst = false;
     } else if (!FullSystem && inst->isInst() &&
                inst->staticInst->isSyscall() && lsq.hasBufferedStores()) {
         // SE syscalls access memory outside the pipeline. Publish older
@@ -1206,6 +1240,11 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
      *  memCommitLimit */
     unsigned int num_mem_refs_committed = 0;
 
+    // A Rocket EX request and a WB retirement use different ports. Reuse
+    // the normal early-issue path, including its fault and barrier checks.
+    bool transfer_open = rocketMemory && !only_commit_microops && !discard &&
+        ex_info.drainState == NotDraining;
+
     if (only_commit_microops && !ex_info.inFlightInsts->empty()) {
         DPRINTF(MinorInterrupt, "Only commit microops %s %d\n",
             *(ex_info.inFlightInsts->front().inst),
@@ -1216,7 +1255,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
         !branch.isStreamChange() && /* No real branch */
         fault == NoFault && /* No faults */
         completed_inst && /* Still finding instructions to execute */
-        num_insts_committed != commitLimit /* Not reached commit limit */
+        (num_insts_committed != commitLimit || transfer_open)
         )
     {
         if (only_commit_microops) {
@@ -1234,6 +1273,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
          *  remains true to the end of the loop body.
          *  Start by considering the the head of the in flight insts queue */
         MinorDynInstPtr inst = head_inflight_inst->inst;
+        const bool transfer_only = num_insts_committed == commitLimit;
 
         bool committed_inst = false;
         bool discard_inst = false;
@@ -1258,13 +1298,14 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
             can_commit_insts);
 
         /* Test for PC events after every instruction */
-        if (isInbetweenInsts(thread_id) && tryPCEvents(thread_id)) {
+        if (!transfer_only && isInbetweenInsts(thread_id) &&
+            tryPCEvents(thread_id)) {
             ThreadContext *thread = cpu.getContext(thread_id);
 
             /* Branch as there was a change in PC */
             updateBranchData(thread_id, BranchData::UnpredictedBranch,
                 MinorDynInst::bubble(), thread->pcState(), branch);
-        } else if (mem_response &&
+        } else if (!transfer_only && mem_response &&
             num_mem_refs_committed < memoryCommitLimit)
         {
             /* Try to commit from the memory responses next */
@@ -1280,7 +1321,40 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     " stream state was unexpected, expected: %d\n",
                     *inst, ex_info.streamSeqNum);
 
+                if (lsq.rawNack(mem_response))
+                    ex_info.killed.clear();
                 lsq.popResponse(mem_response);
+            } else if (lsq.rawNack(mem_response) &&
+                       ex_info.inFlightInsts->occupiedSpace() == 1 &&
+                       ex_info.drainState == NotDraining) {
+                // The entire killed window is still decoded. Re-enter
+                // ID after fetch/decode, with a fresh dynamic load and
+                // translation. For a late translation with younger FUs
+                // already live, use the full stream redirect below.
+                DPRINTF(MinorMem, "Rocket RAW nack inst: %s\n", *inst);
+                while (!ex_info.killed.empty()) {
+                    ex_info.replay.push_front(ex_info.killed.back());
+                    ex_info.killed.pop_back();
+                }
+                MinorDynInstPtr retry = new MinorDynInst(
+                    inst->staticInst, inst->id);
+                retry->pc.reset(inst->pc->clone());
+                std::swap(retry->traceData, inst->traceData);
+                ex_info.replay.emplace_front(1, thread_id);
+                ex_info.replay.front().insts[0] = retry;
+                ex_info.redirectUntil = cpu.curCycle() + Cycles(2);
+                lsq.popResponse(mem_response);
+                discard_inst = true;
+            } else if (mem_response->nacked ||
+                       !lsq.publishStore(mem_response)) {
+                // RocketCore.replay_wb_common: redirect to the fault-free
+                // instruction itself. No completeAcc, PC advance or retire.
+                DPRINTF(MinorMem, "Rocket miss nack inst: %s\n", *inst);
+                ex_info.killed.clear();
+                lsq.popResponse(mem_response);
+                updateBranchData(thread_id, BranchData::UnpredictedBranch,
+                    MinorDynInst::bubble(), *inst->pc, branch);
+                discard_inst = true;
             } else {
                 handleMemResponse(inst, mem_response, branch, fault);
                 committed_inst = true;
@@ -1304,7 +1378,8 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
              *  For any other case, leave it to the normal instruction
              *  issue below to handle them.
              */
-            if (!ex_info.inFUMemInsts->empty() && lsq.canRequest()) {
+            if ((!rocketMemory || transfer_open) &&
+                !ex_info.inFUMemInsts->empty() && lsq.canRequest()) {
                 DPRINTF(MinorExecute, "Trying to commit from mem FUs\n");
 
                 const MinorDynInstPtr head_mem_ref_inst =
@@ -1315,6 +1390,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                 /* Use this, possibly out of order, inst as the one
                  *  to 'commit'/send to the LSQ */
                 if (!fu_inst->isBubble() &&
+                    (!rocketMemory || fu_inst == head_mem_ref_inst) &&
                     !fu_inst->inLSQ &&
                     fu_inst->canEarlyIssue &&
                     ex_info.streamSeqNum == fu_inst->id.streamSeqNum &&
@@ -1330,6 +1406,9 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     completed_inst = true;
                 }
             }
+
+            if (transfer_only && !early_memory_issue)
+                break;
 
             /* Try and commit FU-less insts */
             if (!completed_inst && inst->isNoCostInst()) {
@@ -1472,6 +1551,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
 
         /* Mark the mem inst as being in the LSQ */
         if (issued_mem_ref) {
+            transfer_open = false;
             inst->fuIndex = 0;
             inst->inLSQ = true;
         }
@@ -1854,6 +1934,17 @@ Execute::getCommittingThread()
             can_commit_insts = can_commit_insts &&
                 (!inst->inLSQ || (lsq.findResponse(inst) != NULL));
 
+            // A pending WB response must not hide a ready EX request.
+            if (!can_commit_insts && rocketMemory &&
+                ex_info.drainState == NotDraining &&
+                !ex_info.inFUMemInsts->empty() && lsq.canRequest()) {
+                const auto &mem = ex_info.inFUMemInsts->front().inst;
+                can_commit_insts = mem->canEarlyIssue &&
+                    mem->id.streamSeqNum == ex_info.streamSeqNum &&
+                    inst->id.execSeqNum > mem->instToWaitFor &&
+                    funcUnits[mem->fuIndex]->front().inst == mem;
+            }
+
             if (!inst->inLSQ) {
                 bool can_transfer_mem_inst = false;
                 if (!ex_info.inFUMemInsts->empty() && lsq.canRequest()) {
@@ -1994,6 +2085,7 @@ Execute::isDrained()
 
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         if (!inputBuffer[tid].empty() ||
+            !executeInfo[tid].replay.empty() ||
             !executeInfo[tid].inFlightInsts->empty()) {
 
             return false;

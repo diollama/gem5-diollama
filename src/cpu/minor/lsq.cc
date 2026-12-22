@@ -49,12 +49,115 @@
 #include "cpu/utils.hh"
 #include "debug/Activity.hh"
 #include "debug/MinorMem.hh"
+#include "params/RocketDCache.hh"
+#include "params/RocketDCacheRP.hh"
+#include "sim/system.hh"
 
 namespace gem5
 {
 
 namespace minor
 {
+
+RocketDCacheRP::RocketDCacheRP(const RocketDCacheRPParams &params)
+    : replacement_policy::Random(params)
+{}
+
+ReplaceableEntry *
+RocketDCacheRP::getVictim(const ReplacementCandidates &candidates) const
+{
+    fatal_if(candidates.size() != 4, "Rocket D$ requires four ways");
+    return candidates[state & 3];
+}
+
+void
+RocketDCacheRP::reset(
+    const std::shared_ptr<replacement_policy::ReplacementData> &data) const
+{
+    replacement_policy::Random::reset(data);
+    // DCache.scala:655-660 advances the global selector on the last
+    // cached grant, not on release. MaxPeriodFibonacciLFSR.sv:111-144.
+    const unsigned bit = (state >> 15) ^ (state >> 13) ^
+                         (state >> 12) ^ (state >> 10);
+    state = (state << 1) | (bit & 1);
+}
+
+RocketDCache::RocketDCache(const RocketDCacheParams &params)
+    : Cache(params)
+{}
+
+void
+RocketDCache::recvTimingReq(PacketPtr pkt)
+{
+    // DCache.scala:580-584,793-798: a dirty victim prevents Acquire
+    // on this attempt. The CPU retries after writeback, not after a
+    // fabricated fill. Only the directly attached Minor uses this path.
+    auto *req = pkt->findNextSenderState<LSQ::LSQRequest>();
+    if (req && req->cachedLookup && req->packet == pkt &&
+        !tags->findBlock({pkt->getAddr(), pkt->isSecure()})) {
+        std::vector<CacheBlk *> evictions;
+        auto *victim = tags->findVictim(
+            {pkt->getAddr(), pkt->isSecure()}, blkSize * 8, evictions, 0);
+        if (victim && victim->isValid() && victim->isSet(CacheBlk::DirtyBit)) {
+            PacketList writes;
+            if (handleEvictions(evictions, writes)) {
+                doWritebacks(writes, clockEdge(lookupLatency));
+                req->release = this;
+                return;
+            }
+        }
+    }
+    Cache::recvTimingReq(pkt);
+}
+
+void
+RocketDCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
+    bool deferred_response, bool pending_downgrade)
+{
+    if (pkt->cmd == MemCmd::WriteReq) {
+        auto *req = pkt->findNextSenderState<LSQ::LSQRequest>();
+        if (req && req->cachedLookup && req->packet == pkt) {
+            // DCache.s2_store_valid: a refill acquires permission, but
+            // only a surviving hit may modify the line. As for an
+            // exclusive prefetch, honor snoops promised by the MSHR.
+            if (deferred_response)
+                blk->setCoherenceBits(CacheBlk::DirtyBit);
+            else
+                req->pendingWrite = this;
+            return;
+        }
+    }
+    Cache::satisfyRequest(pkt, blk, deferred_response, pending_downgrade);
+}
+
+bool
+RocketDCache::publish(PacketPtr response)
+{
+    // Never retain a pointer to a way across a snoop or replacement.
+    auto *blk = tags->findBlock({response->getAddr(), response->isSecure()});
+    if (!blk || !blk->isSet(CacheBlk::WritableBit))
+        return false;
+
+    // Reuse the classic byte enables, lock checks and data probes. This
+    // is the data phase of the original request, not a second port send.
+    Packet write(response->req, MemCmd::WriteReq);
+    write.dataStaticConst(response->getConstPtr<uint8_t>());
+    Cache::satisfyRequest(&write, blk);
+    return true;
+}
+
+bool
+LSQ::publishStore(LSQRequestPtr request)
+{
+    if (!request->pendingWrite)
+        return true;
+    if (!request->pendingWrite->publish(request->packet))
+        return false;
+    completingStore = request->request;
+    storeS2 = cpu.curCycle();
+    threadSnoop(request);
+    return true;
+}
 
 LSQ::LSQRequest::LSQRequest(LSQ &port_, MinorDynInstPtr inst_, bool isLoad_,
         PacketDataPtr data_, uint64_t *res_) :
@@ -69,6 +172,7 @@ LSQ::LSQRequest::LSQRequest(LSQ &port_, MinorDynInstPtr inst_, bool isLoad_,
     skipped(false),
     issuedToMemory(false),
     isTranslationDelayed(false),
+    arrival(port_.cpu.curCycle()),
     state(NotIssued)
 {
     request = std::make_shared<Request>();
@@ -153,6 +257,21 @@ LSQ::LSQRequest::containsAddrRangeOf(LSQRequestPtr other_request)
     return ret;
 }
 
+
+bool
+LSQ::LSQRequest::overlapsBytes(const Request &other) const
+{
+    const Addr a = request->getPaddr();
+    const Addr b = other.getPaddr();
+    const auto &ma = request->getByteEnable();
+    const auto &mb = other.getByteEnable();
+    for (Addr i = std::max(a, b); i - a < ma.size() && i - b < mb.size();
+         ++i) {
+        if (ma[i - a] && mb[i - b])
+            return true;
+    }
+    return false;
+}
 
 bool
 LSQ::LSQRequest::isBarrier()
@@ -779,6 +898,11 @@ LSQ::StoreBuffer::canForwardDataToLoad(LSQRequestPtr request,
             slot->inst->id.threadId == request->inst->id.threadId &&
             !slot->packet->req->isCacheMaintenance()) {
             AddrRangeCoverage coverage = slot->containsAddrRangeOf(request);
+            if (coverage == PartialAddrRangeCoverage &&
+                lsq.execute.usesRocketMemory() &&
+                !slot->overlapsBytes(*request->request)) {
+                coverage = NoAddrRangeCoverage;
+            }
 
             if (coverage != NoAddrRangeCoverage) {
                 DPRINTF(MinorMem, "Forwarding: slot: %d result: %s thisAddr:"
@@ -955,10 +1079,78 @@ LSQ::StoreBuffer::minorTrace() const
         numUnissuedAccesses);
 }
 
+bool
+LSQ::waitingForGrant() const
+{
+    // RocketCore.dcache_blocked is not an oracle at EX. The younger
+    // instruction can enter ID before S2 nacks the original access.
+    return release || (refill && cpu.curCycle() >= refill->lookupDone);
+}
+
+bool
+LSQ::canRequest()
+{
+    return !raw && requests.unreservedRemainingSpace() != 0;
+}
+
+bool
+LSQ::rawPending(ThreadID tid) const
+{
+    return raw && raw->inst->id.threadId == tid;
+}
+
+bool
+LSQ::waitForPendingStore(LSQRequestPtr load)
+{
+    // DCache.s1Depends compares enabled lanes, not cache lines. Check
+    // the store awaiting WB too: a WB stall must not hide a RAW in EX.
+    auto conflicts = [load](LSQRequestPtr store) {
+        return store->packet && store->inst->id.threadId ==
+            load->inst->id.threadId &&
+            !store->request->isCacheMaintenance() &&
+            store->overlapsBytes(*load->request);
+    };
+    // WB can lag EX. Time spent waiting to retire is not another pending
+    // store stage. After pstore1/pstore2, ordinary forwarding applies.
+    const Cycles lookup(2);
+    auto hazard = [&](LSQRequestPtr store) {
+        return conflicts(store) && load->arrival <= store->arrival + lookup;
+    };
+    bool pending = false;
+    if (numStoresInTransfers) {
+        if (transfers.occupiedSpace() != 1 ||
+            (!transfers.front()->pendingWrite &&
+             !transfers.front()->needsToBeSentToStoreBuffer()))
+            return true;
+        pending = hazard(transfers.front());
+        if (!pending && conflicts(transfers.front()))
+            return true;
+    }
+    pending = pending || std::any_of(storeBuffer.slots.begin(),
+        storeBuffer.slots.end(), hazard);
+    // A response callback can run before Execute in the same cycle.
+    // The store's S2 mask still participates in that cycle's S1 check.
+    if (completingStore && load->arrival == storeS2 &&
+        completingStore->contextId() == load->request->contextId() &&
+        load->overlapsBytes(*completingStore))
+        pending = true;
+
+    if (pending) {
+        // S1 kills the data access. Report the nack at S2, then drop
+        // this translation; a retry goes through ID and EX again.
+        raw = load;
+        raw->nacked = true;
+        raw->lookupDone = cpu.curCycle() + lookup;
+        raw->setState(LSQRequest::Complete);
+        moveFromRequestsToTransfers(raw);
+    }
+    return pending;
+}
+
 void
 LSQ::tryToSendToTransfers(LSQRequestPtr request)
 {
-    if (state == MemoryNeedsRetry) {
+    if (refill || raw || release || state == MemoryNeedsRetry) {
         DPRINTF(MinorMem, "Request needs retry, not issuing to"
             " memory until retry arrives\n");
         return;
@@ -1032,13 +1224,29 @@ LSQ::tryToSendToTransfers(LSQRequestPtr request)
     bool bufferable = !(request->request->isStrictlyOrdered() ||
                         is_llsc || is_swap || is_atomic || is_release);
 
+    const bool rocket_access = execute.usesRocketMemory() &&
+        bufferable && !request->request->isLocalAccess() &&
+        !request->request->isUncacheable() &&
+        !request->request->isCacheMaintenance() &&
+        dynamic_cast<SingleDataRequest *>(request) &&
+        (is_load || (request->packet->cmd == MemCmd::WriteReq &&
+            request->request->getSize() < cpu.cacheLineSize())) &&
+        !request->inst->staticInst->isPrefetch() &&
+        // A speculative bad address also misses in the classic cache.
+        // It must reach normal precise fault/squash handling, not refill.
+        cpu.getContext(request->inst->id.threadId)->getSystemPtr()->
+            isMemAddr(request->request->getPaddr());
+    request->cachedLookup = rocket_access;
     if (is_load) {
-        if (numStoresInTransfers != 0) {
+        if (rocket_access) {
+            if (waitForPendingStore(request))
+                return;
+        } else if (numStoresInTransfers != 0) {
             DPRINTF(MinorMem, "Load request with stores still in transfers"
                 " queue, stalling\n");
             return;
         }
-    } else {
+    } else if (!rocket_access) {
         /* Store.  Can it be sent to the store buffer? */
         if (bufferable && !request->request->isLocalAccess()) {
             request->setState(LSQRequest::StoreToStoreBuffer);
@@ -1213,6 +1421,28 @@ LSQ::tryToSend(LSQRequestPtr request)
             else
                 request->setState(LSQRequest::RequestIssuing);
         } else if (dcachePort.sendTimingReq(packet)) {
+            if (request->release) {
+                release = request->release;
+                request->nacked = true;
+                request->lookupDone = cpu.curCycle() + Cycles(2);
+                request->setState(LSQRequest::Complete);
+                state = MemoryRunning;
+                DPRINTF(MinorMem, "Rocket release inst: %s\n", *request->inst);
+                return true;
+            }
+            // The directly connected classic L1 records a miss during
+            // access(), before sendTimingReq returns (incMissCount).
+            // Only the S2 decision is clocked; never predict refill time.
+            if (request->cachedLookup &&
+                request->request->getAccessDepth() != 0) {
+                assert(!refill);
+                refill = request;
+                request->nacked = true;
+                request->lookupDone = cpu.curCycle() + Cycles(2);
+            }
+            // One Rocket D$ request port, two outstanding hit stages.
+            if (execute.usesRocketMemory())
+                dataPortFree = cpu.curCycle() + Cycles(1);
             DPRINTF(MinorMem, "Sent data memory request\n");
 
             numAccessesInMemorySystem++;
@@ -1262,7 +1492,7 @@ LSQ::tryToSend(LSQRequestPtr request)
         }
     }
 
-    if (ret)
+    if (ret && !(request->cachedLookup && !request->isLoad))
         threadSnoop(request);
 
     return ret;
@@ -1288,7 +1518,8 @@ LSQ::moveFromRequestsToTransfers(LSQRequestPtr request)
 bool
 LSQ::canSendToMemorySystem()
 {
-    return state == MemoryRunning &&
+    return !refill && !release && state == MemoryRunning &&
+        cpu.curCycle() >= dataPortFree &&
         numAccessesInMemorySystem < inMemorySystemLimit;
 }
 
@@ -1304,6 +1535,19 @@ LSQ::recvTimingResp(PacketPtr response)
         response->cmd.toString());
 
     numAccessesInMemorySystem--;
+
+    if (request == refill) {
+        fatal_if(response->isError(), "Rocket cached refill failed");
+        DPRINTF(MinorMem, "Rocket grant inst: %s\n", *request->inst);
+        refill = nullptr;
+        request->retireResponse(response);
+        if (detachedFill) {
+            detachedFill = false;
+            delete request;
+        }
+        cpu.wakeupOnEvent(Pipeline::ExecuteStageId);
+        return true;
+    }
 
     if (response->isError()) {
         DPRINTF(MinorMem, "Received error response packet: %s\n",
@@ -1329,6 +1573,11 @@ LSQ::recvTimingResp(PacketPtr response)
          *  need to be removed in order */
         if (request->isComplete()) {
             if (!request->isBarrier()) {
+                if (execute.usesRocketMemory() &&
+                    !request->request->isCacheMaintenance()) {
+                    completingStore = request->request;
+                    storeS2 = request->arrival + Cycles(2);
+                }
                 storeBuffer.deleteRequest(request);
             } else {
                 DPRINTF(MinorMem, "Completed transfer for barrier: %s"
@@ -1383,6 +1632,10 @@ LSQ::recvReqRetry()
     if (tryToSend(retryRequest)) {
         /* Successfully sent, need to move the request */
         switch (retryRequest->state) {
+          case LSQRequest::Complete: // dirty victim, no demand packet
+            assert(retryRequest->release);
+            moveFromRequestsToTransfers(retryRequest);
+            break;
           case LSQRequest::RequestIssuing:
             /* In the requests queue */
             moveFromRequestsToTransfers(retryRequest);
@@ -1474,12 +1727,21 @@ LSQ::LSQRequest::~LSQRequest()
 void
 LSQ::step()
 {
+    // Classic WritebackDirty has no response. Observe actual handoff
+    // to the downstream port, never label it a TileLink ReleaseAck.
+    if (release && !release->releasing()) {
+        DPRINTF(MinorMem, "Rocket release accepted\n");
+        release = nullptr;
+    }
+    if (execute.usesRocketMemory())
+        storeBuffer.step();
     /* Try to move address-translated requests between queues and issue
      *  them */
     if (!requests.empty())
         tryToSendToTransfers(requests.front());
 
-    storeBuffer.step();
+    if (!execute.usesRocketMemory())
+        storeBuffer.step();
 }
 
 LSQ::LSQRequestPtr
@@ -1493,6 +1755,9 @@ LSQ::findResponse(MinorDynInstPtr inst)
         /* Same instruction and complete access or a store that's
          *  capable of being moved to the store buffer */
         if (request->inst->id == inst->id) {
+            if (request->nacked)
+                return cpu.curCycle() >= request->lookupDone ?
+                    request : nullptr;
             bool complete = request->isComplete();
             bool can_store = storeBuffer.canInsert();
             bool to_store_buffer = request->state ==
@@ -1522,6 +1787,9 @@ LSQ::popResponse(LSQ::LSQRequestPtr response)
 {
     assert(!transfers.empty() && transfers.front() == response);
 
+    const bool was_full = transfers.unreservedRemainingSpace() == 0;
+    if (response == raw)
+        raw = nullptr;
     transfers.pop();
 
     if (!response->isLoad)
@@ -1530,13 +1798,22 @@ LSQ::popResponse(LSQ::LSQRequestPtr response)
     if (response->issuedToMemory)
         numAccessesIssuedToMemory--;
 
-    if (response->state != LSQRequest::StoreInStoreBuffer) {
+    if (response == refill) {
+        detachedFill = true;
+    } else if (response->state != LSQRequest::StoreInStoreBuffer) {
         DPRINTF(MinorMem, "Deleting %s request: %s\n",
             (response->isLoad ? "load" : "store"),
             *(response->inst));
 
         delete response;
     }
+
+    // LSQ::step ran before WB. A request blocked on the transfer slot
+    // can use the slot just released, without waiting for another tick.
+    if (execute.usesRocketMemory() && was_full && !requests.empty() &&
+        requests.front()->state == LSQRequest::Translated &&
+        !requests.front()->hasPacketsInMemSystem())
+        tryToSendToTransfers(requests.front());
 }
 
 void
@@ -1555,13 +1832,18 @@ LSQ::sendStoreToStoreBuffer(LSQRequestPtr request)
 bool
 LSQ::isDrained()
 {
-    return requests.empty() && transfers.empty() &&
+    return !refill && !release && requests.empty() && transfers.empty() &&
         storeBuffer.isDrained();
 }
 
 bool
 LSQ::needsToTick()
 {
+    if (refill && !detachedFill)
+        return true;
+    if (raw || release || cpu.curCycle() < dataPortFree)
+        return true;
+
     bool ret = false;
 
     if (canSendToMemorySystem()) {

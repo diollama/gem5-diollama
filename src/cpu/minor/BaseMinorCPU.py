@@ -39,12 +39,29 @@
 from m5.defines import buildEnv
 from m5.objects.BaseCPU import BaseCPU
 from m5.objects.BranchPredictor import *
+from m5.objects.Cache import Cache
 from m5.objects.DummyChecker import DummyChecker
 from m5.objects.FuncUnit import OpClass
+from m5.objects.ReplacementPolicies import RandomRP
 from m5.objects.TimingExpr import TimingExpr
 from m5.params import *
 from m5.proxy import *
 from m5.SimObject import SimObject
+
+
+class RocketDCacheRP(RandomRP):
+    type = "RocketDCacheRP"
+    cxx_header = "cpu/minor/lsq.hh"
+    cxx_class = "gem5::minor::RocketDCacheRP"
+
+
+class RocketDCache(Cache):
+    """Blocking L1 with killable Minor store lookups."""
+
+    type = "RocketDCache"
+    cxx_header = "cpu/minor/lsq.hh"
+    cxx_class = "gem5::minor::RocketDCache"
+    replacement_policy = RocketDCacheRP()
 
 
 class MinorOpClass(SimObject):

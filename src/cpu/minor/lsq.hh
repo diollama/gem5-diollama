@@ -53,13 +53,47 @@
 #include "cpu/minor/cpu.hh"
 #include "cpu/minor/pipe_data.hh"
 #include "cpu/minor/trace.hh"
+#include "mem/cache/cache.hh"
+#include "mem/cache/replacement_policies/random_rp.hh"
 #include "mem/packet.hh"
 
 namespace gem5
 {
 
+struct RocketDCacheParams;
+struct RocketDCacheRPParams;
+
 namespace minor
 {
+
+/** Rocket chooses a way even when another way is invalid. Lookup and
+ *  dirty release must see the same choice as the eventual fill. */
+class RocketDCacheRP : public replacement_policy::Random
+{
+    mutable uint16_t state = 1;
+
+  public:
+    explicit RocketDCacheRP(const RocketDCacheRPParams &params);
+    ReplaceableEntry *getVictim(
+        const ReplacementCandidates &candidates) const override;
+    void reset(const std::shared_ptr<replacement_policy::ReplacementData>
+        &data) const override;
+};
+
+/** Keep the classic tag, permission, miss and response paths. Only the
+ *  data-array update of a killable store waits for the S2 decision. */
+class RocketDCache : public Cache
+{
+  protected:
+    void recvTimingReq(PacketPtr pkt) override;
+    void satisfyRequest(PacketPtr pkt, CacheBlk *blk,
+        bool deferred_response, bool pending_downgrade) override;
+
+  public:
+    explicit RocketDCache(const RocketDCacheParams &params);
+    bool publish(PacketPtr response);
+    bool releasing() const { return !writeBuffer.isEmpty(); }
+};
 
 /* Forward declaration */
 class Execute;
@@ -165,6 +199,15 @@ class LSQ : public Named
 
         /** Address translation is delayed due to table walk */
         bool isTranslationDelayed;
+
+        /** EX arrival and pending-store replay, independent of WB stalls. */
+        const Cycles arrival;
+        RocketDCache *pendingWrite = nullptr;
+        bool cachedLookup = false;
+        bool nacked = false;
+        Cycles lookupDone = Cycles(0);
+        RocketDCache *release = nullptr;
+        bool overlapsBytes(const Request &other) const;
 
         enum LSQRequestState
         {
@@ -627,6 +670,16 @@ class LSQ : public Named
      *  between queues */
     void tryToSendToTransfers(LSQRequestPtr request);
 
+    bool waitForPendingStore(LSQRequestPtr load);
+    RocketDCache *release = nullptr;
+    LSQRequestPtr raw = nullptr;
+    Cycles dataPortFree = Cycles(0);
+    // The fill outlives the squashed instruction, not its queue slot.
+    LSQRequestPtr refill = nullptr;
+    bool detachedFill = false;
+    RequestPtr completingStore;
+    Cycles storeS2 = Cycles(0);
+
     /** Try to send (or resend) a memory request's next/only packet to
      *  the memory system.  Returns true if the request was successfully
      *  sent to memory (and was also the last packet in a transfer) */
@@ -666,7 +719,11 @@ class LSQ : public Named
 
     /** Is their space in the request queue to be able to push a request by
      *  issuing an isMemRef instruction */
-    bool canRequest() { return requests.unreservedRemainingSpace() != 0; }
+    bool canRequest();
+    bool rawPending(ThreadID tid) const;
+    bool rawNack(LSQRequestPtr req) const { return req == raw; }
+    bool waitingForGrant() const;
+    bool publishStore(LSQRequestPtr request);
 
     /** Returns a response if it's at the head of the transfers queue and
      *  it's either complete or can be sent on to the store buffer.  After

@@ -45,6 +45,7 @@
 #ifndef __CPU_MINOR_EXECUTE_HH__
 #define __CPU_MINOR_EXECUTE_HH__
 
+#include <deque>
 #include <vector>
 
 #include "base/named.hh"
@@ -182,6 +183,11 @@ class Execute : public Named
 
         /** Rocket cannot bypass counter results in EX or MEM. */
         uint32_t pendingCounters = 0;
+        // Decoded instructions killed between S1 and the WB redirect.
+        std::deque<ForwardInstData> killed;
+        std::deque<ForwardInstData> replay;
+        Cycles redirectUntil = Cycles(0);
+        InstSeqNum lastIssued = 0;
 
         /** Index that we've completed upto in getInput data.  We can say we're
          *  popInput when this equals getInput()->width() */
@@ -342,6 +348,7 @@ class Execute : public Named
 
     /** To allow ExecContext to find the LSQ */
     LSQ &getLSQ() { return lsq; }
+    bool usesRocketMemory() const { return rocketMemory; }
 
     /** Does the given instruction have the right stream sequence number
      *  to be committed? */
