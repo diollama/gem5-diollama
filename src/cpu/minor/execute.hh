@@ -184,6 +184,12 @@ class Execute : public Named
         /** CSR reads block until WB; a RoCC result can outlive WB. */
         uint32_t pendingCounters = 0;
         std::deque<std::pair<Cycles, uint32_t>> counterResponses;
+        // One reservation from ID until squash or the late integer write.
+        MinorDynInstPtr mulDiv;
+        Cycles request = Cycles(0);
+        Cycles ready = Cycles(0);
+        RegVal result = 0;
+        bool integerWB = false;
         // Decoded instructions killed between S1 and the WB redirect.
         std::deque<ForwardInstData> killed;
         std::deque<ForwardInstData> replay;

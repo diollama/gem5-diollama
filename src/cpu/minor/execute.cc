@@ -37,6 +37,7 @@
 
 #include "cpu/minor/execute.hh"
 
+#include <algorithm>
 #include <functional>
 
 #include "cpu/commit_stall.hh"
@@ -254,6 +255,54 @@ counterHazard(const StaticInstPtr &inst, uint32_t pending)
         if (busy(inst->destRegIdx(i)))
             return true;
     return false;
+}
+
+// Keep the ISA's arithmetic and trace result, but do not make it visible
+// to the architectural register file until the response wins arbitration.
+class MulDivContext : public ExecContext
+{
+  public:
+    using ExecContext::ExecContext;
+    using ExecContext::setRegOperand;
+    RegVal result = 0;
+
+    void
+    setRegOperand(const StaticInst *, int, RegVal value) override
+    {
+        result = value;
+    }
+};
+
+// Multiplier.scala: the terminal count is inclusive. The done state
+// asserts valid on the cycle after the final iteration.
+static Cycles
+responseLatency(const StaticInstPtr &op, RegVal a, RegVal b)
+{
+    const uint32_t word = op->getEMI();
+    const bool half = (word & 0x7f) == 0x3b;
+    const unsigned fn = (word & 3) == 3 ? (word >> 12) & 7 : 0;
+    if (op->opClass() == IntMultOp) {
+        const unsigned start = half ? 4 : 0;
+        unsigned count = start;
+        while (count < 7) {
+            if (!fn && count && !(a & (UINT64_MAX >> (8 * count))))
+                break;
+            a >>= 8;
+            ++count;
+        }
+        return Cycles(count - start + 2);
+    }
+
+    const uint64_t mask = half ? UINT32_MAX : UINT64_MAX;
+    const uint64_t sign = (fn & 1) ? 0 : (mask ^ (mask >> 1));
+    const bool negA = a & sign, negB = b & sign;
+    a = (negA ? -a : a) & mask;
+    b = (negB ? -b : b) & mask;
+    const bool negate = (fn & 2) ? negA : (b && negA != negB);
+    // Log2 is six bits, including the subtraction before complement.
+    const unsigned skip = b ?
+        ~(__builtin_clzll(b) - __builtin_clzll(a | 1)) & 63 : 0;
+    return Cycles(66 - (skip ? skip - 1 : 0) + (negA || negB) + negate);
 }
 
 void
@@ -653,6 +702,14 @@ Execute::issue(ThreadID thread_id)
         } else if (thread.pendingCounters && inst->isInst() &&
                    counterHazard(inst->staticInst, thread.pendingCounters)) {
             break;
+        } else if (thread.mulDiv && inst->isInst() &&
+                   (inst->staticInst->opClass() == IntMultOp ||
+                    inst->staticInst->opClass() == IntDivOp ||
+                    inst->staticInst->isSyscall() ||
+                    inst->staticInst->isQuiesce() ||
+                    counterHazard(inst->staticInst, 1U <<
+                        thread.mulDiv->staticInst->destRegIdx(0).index()))) {
+            break;
         } else {
             // RocketCore.hazard_targets includes rd. Test the latest
             // writer's bypass stage, not the new instruction's sources.
@@ -870,6 +927,13 @@ Execute::issue(ThreadID thread_id)
                         }
 
                         /* Issue to FU */
+                        if (rocketMemory && inst->isInst() &&
+                            fu->provides(IntMultOp) && fu->provides(IntDivOp) &&
+                            (inst->staticInst->opClass() == IntMultOp ||
+                             inst->staticInst->opClass() == IntDivOp)) {
+                            thread.mulDiv = inst;
+                            thread.request = cpu.curCycle() + Cycles(1);
+                        }
                         fu->push(fu_inst);
                         /* And start the countdown on activity to allow
                          *  this instruction to get to the end of its FU */
@@ -1161,8 +1225,24 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
 
         DPRINTF(MinorExecute, "Committing inst: %s\n", *inst);
 
-        fault = inst->staticInst->execute(&context,
-            inst->traceData);
+        auto &info = executeInfo[thread_id];
+        if (info.mulDiv == inst) {
+            auto &core = *cpu.threads[thread_id];
+            const auto &op = inst->staticInst;
+            MulDivContext md(cpu, core, *this, inst);
+            auto operand = [&](int i) -> RegVal {
+                const auto &reg = op->srcRegIdx(i);
+                return reg.is(InvalidRegClass) ? 0 : core.getReg(reg);
+            };
+            const auto latency = responseLatency(op, operand(0), operand(1));
+            fault = op->execute(&md, inst->traceData);
+            if (fault == NoFault) {
+                info.ready = info.request + latency;
+                info.result = md.result;
+            }
+        } else {
+            fault = inst->staticInst->execute(&context, inst->traceData);
+        }
 
         if (auto *stall = dynamic_cast<CommitStall *>(fault.get())) {
             // No PC advance, barrier completion or speculative side effect.
@@ -1626,6 +1706,13 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
             }
 
             scoreboard[thread_id].clearInstDests(inst, inst->isMemRef());
+            if (ex_info.mulDiv == inst && (discard_inst || fault != NoFault))
+                ex_info.mulDiv = nullptr;
+            if (ex_info.mulDiv && committed_inst && fault == NoFault) {
+                for (int i = 0; i < inst->staticInst->numDestRegs(); ++i)
+                    ex_info.integerWB |=
+                        inst->staticInst->destRegIdx(i).is(IntRegClass);
+            }
             if (rocketCsrRead(inst))
                 ex_info.pendingCounters &= ~counterDest(inst->staticInst);
             // GemminiISA.COUNTER_OP with xd (not a posted command).
@@ -1690,6 +1777,11 @@ Execute::isInbetweenInsts(ThreadID thread_id) const
 void
 Execute::evaluate()
 {
+    for (auto &info : executeInfo) {
+        info.integerWB = false;
+        if (info.mulDiv && info.request == cpu.curCycle())
+            DPRINTF(MinorExecute, "MD request inst: %s\n", *info.mulDiv);
+    }
     if (!inp.outputWire->isBubble())
         inputBuffer[inp.outputWire->threadId].setTail(*inp.outputWire);
 
@@ -1759,6 +1851,24 @@ Execute::evaluate()
                 cpu.wakeupOnEvent(Pipeline::ExecuteStageId);
                 setDrainState(commit_tid, DrainAllInsts);
             }
+        }
+        for (ThreadID tid = 0; tid < cpu.numThreads; ++tid) {
+            auto &info = executeInfo[tid];
+            if (!info.mulDiv || !info.ready || info.ready > cpu.curCycle())
+                continue;
+            if (info.ready == cpu.curCycle())
+                DPRINTF(MinorExecute, "MD valid inst: %s\n", *info.mulDiv);
+            if (info.integerWB || (!info.counterResponses.empty() &&
+                info.counterResponses.front().first == cpu.curCycle()))
+                continue;
+            const auto &op = info.mulDiv->staticInst;
+            if (op->destRegIdx(0).is(IntRegClass)) {
+                cpu.threads[tid]->setReg(op->destRegIdx(0), info.result);
+                cpu.executeStats[tid]->numIntRegWrites++;
+            }
+            DPRINTF(MinorExecute, "MD fire inst: %s\n", *info.mulDiv);
+            info.mulDiv = nullptr;
+            info.ready = Cycles(0);
         }
         ThreadID issue_tid = getIssuingThread();
         /* This will issue merrily even when interrupted in the sure and
@@ -1849,6 +1959,8 @@ Execute::evaluate()
        (interrupted ? " (interrupted)" : ""));
 
     bool need_to_tick =
+       std::any_of(executeInfo.begin(), executeInfo.end(),
+           [](const auto &info) { return bool(info.mulDiv); }) ||
        num_issued != 0 || /* Issued some insts this cycle */
        !becoming_stalled || /* Some FU pipelines can still move */
        can_issue_next || /* Can still issue a new inst */
@@ -1896,7 +2008,8 @@ Execute::checkInterrupts(BranchData& branch, bool& interrupted)
         DPRINTF(MinorInterrupt, "[tid:%d] thread_interrupted?=%d isInbetweenInsts?=%d\n",
                 tid, thread_interrupted, isInbetweenInsts(tid));
         /* Act on interrupts */
-        if (thread_interrupted && isInbetweenInsts(tid)) {
+        if (thread_interrupted && !executeInfo[tid].ready &&
+            isInbetweenInsts(tid)) {
             if (takeInterrupt(tid, branch)) {
                 interruptPriority = tid;
                 return tid;
@@ -2132,6 +2245,7 @@ Execute::isDrained()
 
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         if (!inputBuffer[tid].empty() ||
+            executeInfo[tid].mulDiv ||
             !executeInfo[tid].replay.empty() ||
             !executeInfo[tid].inFlightInsts->empty()) {
 
