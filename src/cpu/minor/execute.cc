@@ -717,9 +717,27 @@ Execute::issue(ThreadID thread_id)
             if (rocketMemory && inst->isInst()) {
                 const auto &sb = scoreboard[thread_id];
                 const auto &op = inst->staticInst;
+                // RocketCore checks all FP sources (including rs3) and
+                // the destination against the same pending writers.
+                for (const auto &slot : thread.fpCompletions) {
+                    const auto &writer = slot.inst->staticInst;
+                    const auto &rd = writer->destRegIdx(0);
+                    for (int i = 0; i < op->numSrcRegs(); ++i) {
+                        if (op->srcRegIdx(i) == rd)
+                            return num_insts_issued;
+                    }
+                    for (int i = 0; i < op->numDestRegs(); ++i) {
+                        if (op->destRegIdx(i) == rd)
+                            return num_insts_issued;
+                    }
+                }
                 bool waw = false;
                 for (int i = 0; i < op->numDestRegs(); ++i) {
                     const RegId &reg = op->destRegIdx(i);
+                    if (reg.is(FloatRegClass)) {
+                        waw |= sb.numResults[sb.floatRegOffset + reg.index()] != 0;
+                        continue;
+                    }
                     if (reg.classValue() != IntRegClass ||
                         reg.index() == 0 || reg.index() >= 32)
                         continue;
@@ -1707,7 +1725,30 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                 lsq.completeMemBarrierInst(inst, committed_inst);
             }
 
-            scoreboard[thread_id].clearInstDests(inst, inst->isMemRef());
+            auto &sb = scoreboard[thread_id];
+            if (rocketMemory && committed_inst && !discard_inst &&
+                fault == NoFault && inst->isInst() &&
+                inst->staticInst->numDestRegs() &&
+                inst->flatDestRegIdx[0].is(FloatRegClass)) {
+                // Minor executes the ISA operation at retirement. Preserve
+                // the scoreboard deadline past that point, not the FU head.
+                // FloatCmp and FloatCvt can also write x registers; those
+                // use ordinary integer WB and never occupy this slot.
+                const auto rd = inst->flatDestRegIdx[0].index();
+                const auto now = cpu.curCycle();
+                const auto release = std::max(sb.returnCycle[sb.floatRegOffset + rd],
+                                              now + Cycles(1));
+                const auto op = inst->staticInst->opClass();
+                const bool fma = op == FloatAddOp || op == FloatMultOp ||
+                                 op == FloatMultAccOp;
+                const auto wb = inst->staticInst->isLoad() ? now + Cycles(1) :
+                    (fma && release == now + Cycles(1) ? release :
+                     release - Cycles(1));
+                ex_info.fpCompletions.push_back({inst, wb, release});
+                if (wb == now)
+                    DPRINTF(MinorExecute, "FP WB inst: %s\n", *inst);
+            }
+            sb.clearInstDests(inst, inst->isMemRef());
             if (ex_info.mulDiv == inst && (discard_inst || fault != NoFault))
                 ex_info.mulDiv = nullptr;
             if (ex_info.mulDiv && committed_inst && fault == NoFault) {
@@ -1784,6 +1825,15 @@ Execute::evaluate()
 {
     for (auto &info : executeInfo) {
         info.integerWB = false;
+        auto &slots = info.fpCompletions;
+        for (auto it = slots.begin(); it != slots.end();) {
+            if (it->wb == cpu.curCycle())
+                DPRINTF(MinorExecute, "FP WB inst: %s\n", *it->inst);
+            if (it->release <= cpu.curCycle())
+                it = slots.erase(it);
+            else
+                ++it;
+        }
         if (info.mulDiv && info.request == cpu.curCycle())
             DPRINTF(MinorExecute, "MD request inst: %s\n", *info.mulDiv);
     }
@@ -1940,7 +1990,12 @@ Execute::evaluate()
         if (!info.inFlightInsts->empty()) {
             const QueuedInst &head_inst = info.inFlightInsts->front();
 
-            if (head_inst.inst->isNoCostInst()) {
+            // An FP load hit returns one cycle before its consumer can
+            // issue. Do not sleep through the response just because the
+            // next instruction still fails the FP scoreboard test.
+            if (head_inst.inst->isNoCostInst() ||
+                (rocketMemory && head_inst.inst->inLSQ &&
+                 head_inst.inst->staticInst->opClass() == FloatMemReadOp)) {
                 head_inst_might_commit = true;
             } else {
                 FUPipeline *fu = funcUnits[head_inst.inst->fuIndex];
@@ -1965,7 +2020,9 @@ Execute::evaluate()
 
     bool need_to_tick =
        std::any_of(executeInfo.begin(), executeInfo.end(),
-           [](const auto &info) { return bool(info.mulDiv); }) ||
+           [](const auto &info) {
+               return bool(info.mulDiv) || !info.fpCompletions.empty();
+           }) ||
        num_issued != 0 || /* Issued some insts this cycle */
        !becoming_stalled || /* Some FU pipelines can still move */
        can_issue_next || /* Can still issue a new inst */
@@ -2251,6 +2308,7 @@ Execute::isDrained()
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         if (!inputBuffer[tid].empty() ||
             executeInfo[tid].mulDiv ||
+            !executeInfo[tid].fpCompletions.empty() ||
             !executeInfo[tid].replay.empty() ||
             !executeInfo[tid].inFlightInsts->empty()) {
 

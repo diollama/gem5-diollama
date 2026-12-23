@@ -190,6 +190,15 @@ class Execute : public Named
         Cycles ready = Cycles(0);
         RegVal result = 0;
         bool integerWB = false;
+        // Retired scalar FP writers can still interlock ID. The long
+        // pipes clear the scoreboard one cycle after their WB slot.
+        struct FpCompletion
+        {
+            MinorDynInstPtr inst;
+            Cycles wb;
+            Cycles release;
+        };
+        std::vector<FpCompletion> fpCompletions;
         // Decoded instructions killed between S1 and the WB redirect.
         std::deque<ForwardInstData> killed;
         std::deque<ForwardInstData> replay;
