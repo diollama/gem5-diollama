@@ -1199,9 +1199,11 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
     } else if (rocketMemory && FullSystem && inst->isNoCostInst() &&
                uint32_t(inst->staticInst->getEMI()) == 0x00100073 &&
                thread->getSystemPtr()->workload->getSemihosting() &&
-               lsq.hasBufferedStores()) {
+               (lsq.hasBufferedStores() || executeInfo[thread_id].ready)) {
         // RISC-V semihosting EBREAK reads guest memory through a functional
         // port proxy, which cannot see stores still buffered by Minor.
+        // It also reads a0/a1 and writes a0 outside the scoreboard. Wait
+        // for retired MulDiv writes, not a younger in-flight reservation.
         completed_inst = false;
     } else if (!FullSystem && inst->isInst() &&
                inst->staticInst->isSyscall() && lsq.hasBufferedStores()) {
@@ -1709,9 +1711,12 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
             if (ex_info.mulDiv == inst && (discard_inst || fault != NoFault))
                 ex_info.mulDiv = nullptr;
             if (ex_info.mulDiv && committed_inst && fault == NoFault) {
-                for (int i = 0; i < inst->staticInst->numDestRegs(); ++i)
-                    ex_info.integerWB |=
-                        inst->staticInst->destRegIdx(i).is(IntRegClass);
+                // Rocket arbitrates on wxd even when rd is x0. The typed
+                // count survives x0 suppression; C.J and C.JR omit rd
+                // entirely but expand to JAL/JALR with rd=x0.
+                const auto &op = inst->staticInst;
+                ex_info.integerWB |= op->numDestRegs(IntRegClass) ||
+                    (op->opClass() == IntAluOp && op->isUncondCtrl());
             }
             if (rocketCsrRead(inst))
                 ex_info.pendingCounters &= ~counterDest(inst->staticInst);
