@@ -117,7 +117,7 @@ class Execute : public Named
 
     const bool rocketMemory;
 
-    bool rocketCounterRead(const MinorDynInstPtr &inst) const;
+    bool rocketCsrRead(const MinorDynInstPtr &inst) const;
 
     /** The FU index of the non-existent costless FU for instructions
      *  which pass the MinorDynInst::isNoCostInst test */
@@ -181,8 +181,9 @@ class Execute : public Named
         /** Memory ref instructions still in the FUs */
         Queue<QueuedInst, ReportTraitsAdaptor<QueuedInst> > *inFUMemInsts;
 
-        /** Rocket cannot bypass counter results in EX or MEM. */
+        /** CSR reads block until WB; a RoCC result can outlive WB. */
         uint32_t pendingCounters = 0;
+        std::deque<std::pair<Cycles, uint32_t>> counterResponses;
         // Decoded instructions killed between S1 and the WB redirect.
         std::deque<ForwardInstData> killed;
         std::deque<ForwardInstData> replay;

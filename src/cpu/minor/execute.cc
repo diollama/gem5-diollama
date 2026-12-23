@@ -222,7 +222,7 @@ Execute::popInput(ThreadID tid)
 }
 
 bool
-Execute::rocketCounterRead(const MinorDynInstPtr &inst) const
+Execute::rocketCsrRead(const MinorDynInstPtr &inst) const
 {
     if (!rocketMemory || !inst->isNoCostInst())
         return false;
@@ -230,10 +230,7 @@ Execute::rocketCounterRead(const MinorDynInstPtr &inst) const
     // RocketCore.id_csr_ren: CSRRS/CSRRC (including immediate forms)
     // with rs1/uimm zero. CSRRW always writes, even with a zero source.
     const uint32_t word = inst->staticInst->getEMI();
-    const unsigned csr = word >> 20;
-    return (word & 0x000fa07f) == 0x2073 &&
-        ((csr >= 0xc00 && csr <= 0xc02) ||
-         (csr >= 0xc80 && csr <= 0xc82));
+    return (word & 0x000fa07f) == 0x2073;
 }
 
 static uint32_t
@@ -271,7 +268,7 @@ Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
     bool force_branch = thread->status() != ThreadContext::Suspended &&
         !inst->isFault() &&
         inst->isLastOpInInst() &&
-        ((inst->staticInst->isSerializeAfter() && !rocketCounterRead(inst)) ||
+        ((inst->staticInst->isSerializeAfter() && !rocketCsrRead(inst)) ||
          inst->staticInst->isSquashAfter());
 
     DPRINTF(Branch, "tryToBranch before: %s after: %s%s\n",
@@ -597,6 +594,12 @@ Execute::issue(ThreadID thread_id)
     if (!insts_in || cpu.curCycle() < thread.redirectUntil)
         return 0;
 
+    while (!thread.counterResponses.empty() &&
+           thread.counterResponses.front().first <= cpu.curCycle()) {
+        thread.pendingCounters &= ~thread.counterResponses.front().second;
+        thread.counterResponses.pop_front();
+    }
+
     /* Start from the first FU */
     unsigned int fu_index = 0;
 
@@ -651,6 +654,37 @@ Execute::issue(ThreadID thread_id)
                    counterHazard(inst->staticInst, thread.pendingCounters)) {
             break;
         } else {
+            // RocketCore.hazard_targets includes rd. Test the latest
+            // writer's bypass stage, not the new instruction's sources.
+            // The scoreboard clears discarded writers on squash.
+            if (rocketMemory && inst->isInst()) {
+                const auto &sb = scoreboard[thread_id];
+                const auto &op = inst->staticInst;
+                bool waw = false;
+                for (int i = 0; i < op->numDestRegs(); ++i) {
+                    const RegId &reg = op->destRegIdx(i);
+                    if (reg.classValue() != IntRegClass ||
+                        reg.index() == 0 || reg.index() >= 32)
+                        continue;
+                    const auto rd = reg.index();
+                    const int writer = sb.fuIndices[rd];
+                    if (writer < 0 || writer >= int(numFuncUnits))
+                        continue;
+                    auto *ops = funcUnits[writer]->description.opClasses;
+                    // An integer destination is not necessarily a scalar
+                    // writer (e.g. FMV.X.D). FP and MulDiv have distinct
+                    // completion protocols, not the load bypass stages.
+                    const bool alu = ops->provides(IntAluOp);
+                    if (!alu && !ops->provides(MemReadOp) &&
+                        !ops->provides(MemWriteOp))
+                        continue;
+                    const Cycles bypass = alu ? Cycles(2) : Cycles(0);
+                    waw |= sb.numUnpredictableResults[rd] ||
+                           sb.returnCycle[rd] > cpu.curCycle() + bypass;
+                }
+                if (waw)
+                    break;
+            }
             /* Try and issue an instruction into an FU, assume we didn't and
              * fix that in the loop */
             issued = false;
@@ -683,7 +717,7 @@ Execute::issue(ThreadID thread_id)
 
                     // CSR.R uses the scalar WB slot three cycles after ID.
                     // Keep the FU-less path; only its result is interlocked.
-                    const bool counter = rocketCounterRead(inst);
+                    const bool counter = rocketCsrRead(inst);
                     if (counter) {
                         inst->minimumCommitCycle = cpu.curCycle() + Cycles(3);
                         thread.pendingCounters |= counterDest(inst->staticInst);
@@ -1592,14 +1626,27 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
             }
 
             scoreboard[thread_id].clearInstDests(inst, inst->isMemRef());
-            if (rocketCounterRead(inst))
+            if (rocketCsrRead(inst))
                 ex_info.pendingCounters &= ~counterDest(inst->staticInst);
+            // GemminiISA.COUNTER_OP with xd (not a posted command).
+            // At WB the RoCC command fires; ll_wen releases the integer
+            // destination seven cycles later. Never enqueue a squashed op.
+            if (rocketMemory && committed_inst && !discard_inst &&
+                fault == NoFault && inst->isInst() &&
+                (inst->staticInst->getEMI() & 0xfe00707f) == 0xfc00707b) {
+                const auto dest = counterDest(inst->staticInst);
+                if (dest) {
+                    ex_info.pendingCounters |= dest;
+                    ex_info.counterResponses.emplace_back(
+                        cpu.curCycle() + Cycles(7), dest);
+                }
+            }
         }
 
         /* Handle per-cycle instruction counting */
         if (committed_inst) {
             bool is_no_cost_inst = inst->isNoCostInst() &&
-                !rocketCounterRead(inst);
+                !rocketCsrRead(inst);
 
             /* Don't show no cost instructions as having taken a commit
              *  slot */
