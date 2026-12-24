@@ -47,6 +47,8 @@
 #include "arch/generic/pcstate.hh"
 #include "base/compiler.hh"
 #include "base/trace.hh"
+#include "cpu/pred/rocket_btb.hh"
+#include "cpu/pred/rocket_bht.hh"
 #include "debug/Branch.hh"
 
 namespace gem5
@@ -60,6 +62,7 @@ BPredUnit::BPredUnit(const Params &params)
       numThreads(params.numThreads),
       requiresBTBHit(params.requiresBTBHit),
       updateBTBAtSquash(params.updateBTBAtSquash),
+      rocketPackets(params.rocketPackets),
       instShiftAmt(params.instShiftAmt),
       predHist(numThreads),
       btb(params.btb),
@@ -156,8 +159,11 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     } else {
         // Conditional branches -------
         ++stats.condPredicted;
-        Prediction condPred =
-            cPred->lookup(tid, pc.instAddr(), hist->bpHistory);
+        // RocketCore tags the packet containing the final halfword,
+        // including a 32-bit branch split across two fetch packets.
+        const Addr lookupPC = rocketPackets ?
+            (pc.instAddr() + inst->size() - 2) & ~Addr(3) : pc.instAddr();
+        Prediction condPred = cPred->lookup(tid, lookupPC, hist->bpHistory);
         hist->condPred = condPred.taken;
 
         if (overridingCPred) {
@@ -205,7 +211,11 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * chance to detect a branch without a BTB hit.
      */
     stats.BTBLookups++;
-    BTBLookupResult btb_res = btb->lookup(tid, pc.instAddr(), brType);
+    auto *rocket = rocketPackets ? dynamic_cast<RocketBTB *>(btb) : nullptr;
+    const Addr last = rocket ? hist->pc + inst->size() - 2 : hist->pc;
+    BTBLookupResult btb_res = rocket ?
+        rocket->predict(last, brType, hist->condPred, hist->rocketWay) :
+        btb->lookup(tid, pc.instAddr(), brType);
     const PCStateBase *btb_target = btb_res.target;
     // The BTB and CBP are accessed in parallel. The total latency should be
     // the maximum of the bpred latency and the BTB latency.
@@ -310,6 +320,22 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     }
 
 
+    // On a cold packet the S2 scanner can supply a direct target or
+    // the RAS head even when the S1 BTB had no target.
+    if (rocket && !hist->btbHit && hist->condPred) {
+        if (inst->isDirectCtrl()) {
+            hist->target = inst->branchTarget(pc);
+            hist->targetProvider = TargetProvider::BTB;
+        }
+        if (hist->target)
+            rocket->install(last, *hist->target, brType, inst, hist->rocketWay);
+    }
+    // Only a taken S2 scan marks the prediction entry as a replacement.
+    // Without a low-tag match OHToUInt(idxHit) is zero, and MEM uses
+    // that response slot for an unpredicted taken conditional.
+    if (rocket && !hist->btbHit && !hist->condPred)
+        hist->rocketWay = 0;
+
     /** ----------------------------------------------
      * Fallthrough
      * -----------------------------------------------
@@ -322,6 +348,11 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
         inst->advancePC(*hist->target);
         hist->predTaken = false;
     }
+    // A predicted conditional edge to the sequential address does not
+    // redirect the stream. Rocket recovers on wrong NPC, not direction.
+    if (rocket && !hist->uncond &&
+        hist->target->instAddr() == hist->pc + inst->size())
+        hist->predTaken = false;
     stats.targetProvider[tid][hist->targetProvider]++;
 
     // The actual prediction is done.
@@ -351,6 +382,10 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     cPred->updateHistories(tid, hist->pc, hist->uncond, hist->predTaken,
                            hist->target->instAddr(), hist->inst,
                            hist->bpHistory);
+    if (rocket && hist->btbHit && !hist->uncond && hist->condPred) {
+        if (auto *bht = dynamic_cast<RocketBHT *>(cPred))
+            bht->forwardTarget(tid, hist->target->instAddr());
+    }
 
     if (overridingCPred) {
         overridingCPred->updateHistories(
@@ -661,7 +696,7 @@ BPredUnit::updateBTB(ThreadID tid, PredictorHistory *&hist)
     // (requiresBTBHit=False) we will not install `returns`
     // and `indirect` branchee into the BTB.
     if (!requiresBTBHit) {
-        if (hist->inst->isReturn()) return;
+        if (hist->inst->isReturn() && !rocketPackets) return;
         // For indirect branches we do install them if there is no
         // indirector available
         if (iPred && hist->inst->isIndirectCtrl()) return;
@@ -677,7 +712,13 @@ BPredUnit::updateBTB(ThreadID tid, PredictorHistory *&hist)
 
     stats.uniqueBranches.insert(hist->pc);
     stats.BTBUpdates++;
-    btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
+    auto *rocket = rocketPackets ? dynamic_cast<RocketBTB *>(btb) : nullptr;
+    if (rocket) {
+        rocket->install(hist->pc + hist->inst->size() - 2, *hist->target,
+                        hist->type, hist->inst, hist->rocketWay);
+    } else {
+        btb->update(tid, hist->pc, *hist->target, hist->type, hist->inst);
+    }
     btb->incorrectTarget(hist->pc, hist->type);
 }
 

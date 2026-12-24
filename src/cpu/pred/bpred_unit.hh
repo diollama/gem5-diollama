@@ -80,6 +80,8 @@ class BPredUnit : public SimObject
      */
     BPredUnit(const Params &p);
 
+    bool usesRocketPackets() const { return rocketPackets; }
+
     void regProbePoints() override;
 
     /** Perform sanity checks after a drain. */
@@ -336,6 +338,7 @@ class BPredUnit : public SimObject
 
         /** Was BTB hit at prediction time */
         bool btbHit;
+        unsigned rocketWay = 0;
 
         /** Which component provided the target */
         TargetProvider targetProvider;
@@ -444,6 +447,7 @@ class BPredUnit : public SimObject
      * However, it can also lead to BTB pollution if the branch is on the
      * false path and will be squashed later. */
     const bool updateBTBAtSquash;
+    const bool rocketPackets;
 
     /** Number of bits to shift instructions by for predictor addresses. */
     const unsigned instShiftAmt;

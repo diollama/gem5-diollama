@@ -192,6 +192,7 @@ class ReturnAddrStack : public SimObject
         bool wasCall = false;
         /** The entry that poped from the RAS (only valid if a return). */
         std::unique_ptr<PCStateBase> ras_entry;
+        std::unique_ptr<PCStateBase> overwritten;
         /** The RAS index (top of stack pointer) of the instruction */
         unsigned tos = 0;
     };
@@ -205,6 +206,7 @@ class ReturnAddrStack : public SimObject
     unsigned numEntries;
     /** The number of threads */
     unsigned numThreads;
+    const bool rocketStack;
 
     struct ReturnAddrStackStats : public statistics::Group
     {

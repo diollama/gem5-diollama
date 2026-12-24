@@ -116,6 +116,7 @@ class Execute : public Named
     bool allowEarlyMemIssue;
 
     const bool rocketMemory;
+    const bool rocketPackets;
 
     bool rocketCsrRead(const MinorDynInstPtr &inst) const;
 

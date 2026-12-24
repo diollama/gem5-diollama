@@ -135,6 +135,7 @@ ReturnAddrStack::ReturnAddrStack(const Params &p)
     : SimObject(p),
       numEntries(p.numEntries),
       numThreads(p.numThreads),
+      rocketStack(p.rocketStack),
       stats(this)
 {
     DPRINTF(RAS, "Create RAS stacks.\n");
@@ -175,6 +176,11 @@ ReturnAddrStack::push(ThreadID tid, const PCStateBase &pc,
     stats.pushes++;
     history->pushed = true;
 
+    if (rocketStack && addrStacks[tid].full()) {
+        auto &stack = addrStacks[tid];
+        const auto next = (stack.tos + 1) % numEntries;
+        history->overwritten = std::move(stack.addrStack[next]);
+    }
     addrStacks[tid].push(pc);
 
     DPRINTF(RAS, "%s: RAS[%i] <= %#x. Entries used: %i, tid:%i\n", __func__,
@@ -187,6 +193,10 @@ ReturnAddrStack::push(ThreadID tid, const PCStateBase &pc,
 const PCStateBase*
 ReturnAddrStack::pop(ThreadID tid, void * &ras_history)
 {
+    if (rocketStack && addrStacks[tid].empty()) {
+        DPRINTF(RAS, "Empty RAS: no return target\n");
+        return nullptr;
+    }
     // Note: The RAS may be both popped and pushed to
     //       support coroutines.
     if (ras_history == nullptr) {
@@ -226,7 +236,13 @@ ReturnAddrStack::squash(ThreadID tid, void * &ras_history)
 
     if (history->pushed) {
         stats.pops++;
-        addrStacks[tid].pop();
+        auto &stack = addrStacks[tid];
+        if (history->overwritten) {
+            stack.addrStack[stack.tos] = std::move(history->overwritten);
+            stack.decrTos();
+        } else {
+            stack.pop();
+        }
 
         DPRINTF(RAS, "RAS::%s Incorrect push. Pop RAS[%i]. "
                 "Entries used: %i, tid:%i\n", __func__,

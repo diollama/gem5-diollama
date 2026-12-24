@@ -76,6 +76,7 @@ class ReturnAddrStack(SimObject):
 
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
     numEntries = Param.Unsigned(16, "Number of RAS entries")
+    rocketStack = Param.Bool(False, "Bound pops and restore saturated pushes")
 
 
 class BranchTargetBuffer(ClockedObject):
@@ -118,6 +119,15 @@ class BTBSetAssociative(BTBIndexingPolicy):
 
     # Number of threads sharing the BTB
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
+
+
+class RocketBTB(BranchTargetBuffer):
+    type = "RocketBTB"
+    cxx_class = "gem5::branch_prediction::RocketBTB"
+    cxx_header = "cpu/pred/rocket_btb.hh"
+
+    numEntries = Param.Unsigned(28, "Rocket BTB entries")
+    associativity = Param.Unsigned(28, "Single-set tree PLRU")
 
 
 class SimpleBTB(BranchTargetBuffer):
@@ -258,6 +268,7 @@ class BranchPredictor(SimObject):
     type = "BranchPredictor"
     cxx_class = "gem5::branch_prediction::BPredUnit"
     cxx_header = "cpu/pred/bpred_unit.hh"
+    rocketPackets = Param.Bool(False, "Use the final halfword's fetch packet")
 
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
     instShiftAmt = Param.Unsigned(
@@ -315,6 +326,16 @@ class BranchPredictor(SimObject):
         "instead of direction history from all branches. Widely implemented "
         "in modern server CPUs: https://ieeexplore.ieee.org/document/9246215",
     )
+
+
+class RocketBHT(ConditionalPredictor):
+    type = "RocketBHT"
+    cxx_class = "gem5::branch_prediction::RocketBHT"
+    cxx_header = "cpu/pred/rocket_bht.hh"
+
+    numEntries = Param.Unsigned(512, "Rocket BHT entries")
+    counterBits = Param.Unsigned(1, "Last direction per entry")
+    historyBits = Param.Unsigned(8, "Speculative direction history")
 
 
 class LocalBP(ConditionalPredictor):

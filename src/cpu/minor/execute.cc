@@ -46,6 +46,7 @@
 #include "cpu/minor/fetch1.hh"
 #include "cpu/minor/lsq.hh"
 #include "cpu/op_class.hh"
+#include "cpu/pred/bpred_unit.hh"
 #include "debug/Activity.hh"
 #include "debug/Branch.hh"
 #include "debug/Drain.hh"
@@ -82,6 +83,7 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
       setTraceTimeOnIssue(params.executeSetTraceTimeOnIssue),
       allowEarlyMemIssue(params.executeAllowEarlyMemoryIssue),
       rocketMemory(params.executeRocketMemory),
+      rocketPackets(params.branchPred->usesRocketPackets()),
       noCostFUIndex(fuDescriptions.funcUnits.size() + 1),
       lsq(name_ + ".lsq", name_ + ".dcache_port", cpu_, *this,
           params.executeMaxAccessesInMemory, params.executeMemoryWidth,
@@ -379,6 +381,11 @@ Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
             inst->pc->instAddr(), target->instAddr(), *inst);
 
         reason = BranchData::UnpredictedBranch;
+    } else if (rocketPackets && inst->triedToPredict &&
+               inst->staticInst->isCondCtrl()) {
+        // MEM trains every conditional, including correct fallthroughs.
+        // Notify Fetch2 now without changing the fetch stream.
+        reason = BranchData::CorrectlyPredictedBranch;
     } else {
         /* No branch at all */
         reason = BranchData::NoBranch;

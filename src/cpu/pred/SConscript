@@ -45,8 +45,9 @@ SimObject('BranchPredictor.py',
     sim_objects=[
     'BranchPredictor',
     'ConditionalPredictor',
+    'RocketBHT',
     'IndirectPredictor', 'SimpleIndirectPredictor',
-    'BranchTargetBuffer', 'SimpleBTB', 'BTBLevel', 'MultiLevelBTB',
+    'BranchTargetBuffer', 'SimpleBTB', 'RocketBTB', 'BTBLevel', 'MultiLevelBTB',
     'BTBIndexingPolicy', 'BTBSetAssociative',
     'ReturnAddrStack',
     'ITTAGE', 'ITTAGE_TAGE',
@@ -66,6 +67,7 @@ SimObject('BranchPredictor.py',
 
 Source('bpred_unit.cc')
 Source('2bit_local.cc')
+Source('rocket_bht.cc')
 Source('simple_indirect.cc')
 Source('conditional.cc')
 Source('it_tage.cc')
@@ -90,6 +92,7 @@ Source('tage_sc_l_64KB.cc')
 Source('gshare.cc')
 Source('btb.cc')
 Source('simple_btb.cc')
+Source('rocket_btb.cc')
 Source('multi_level_btb.cc')
 DebugFlag('Indirect')
 DebugFlag('BTB')
