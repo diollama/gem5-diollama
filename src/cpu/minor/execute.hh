@@ -60,6 +60,8 @@
 namespace gem5
 {
 
+namespace branch_prediction { class BPredUnit; }
+
 namespace minor
 {
 
@@ -116,7 +118,7 @@ class Execute : public Named
     bool allowEarlyMemIssue;
 
     const bool rocketMemory;
-    const bool rocketPackets;
+    branch_prediction::BPredUnit *const rocketPredictor;
 
     bool rocketCsrRead(const MinorDynInstPtr &inst) const;
 

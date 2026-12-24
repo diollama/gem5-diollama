@@ -48,6 +48,7 @@ class RocketBHT : public ConditionalPredictor
     };
 
     std::bitset<512> table;
+    const bool hashHistory;
     std::vector<Pipeline> history;
 };
 

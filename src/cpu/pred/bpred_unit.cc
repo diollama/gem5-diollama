@@ -213,10 +213,17 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     stats.BTBLookups++;
     auto *rocket = rocketPackets ? dynamic_cast<RocketBTB *>(btb) : nullptr;
     const Addr last = rocket ? hist->pc + inst->size() - 2 : hist->pc;
+    if (rocket)
+        rocket->begin(seqNum);
     BTBLookupResult btb_res = rocket ?
         rocket->predict(last, brType, hist->condPred, hist->rocketWay) :
         btb->lookup(tid, pc.instAddr(), brType);
     const PCStateBase *btb_target = btb_res.target;
+    if (rocket) {
+        DPRINTF(Branch, "Rocket response sn=%llu last=%#x way=%u target=%#x\n",
+                seqNum, last, hist->rocketWay,
+                btb_target ? btb_target->instAddr() : 0);
+    }
     // The BTB and CBP are accessed in parallel. The total latency should be
     // the maximum of the bpred latency and the BTB latency.
     totalLatency = std::max(totalLatency, btb_res.latency);
@@ -327,8 +334,12 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
             hist->target = inst->branchTarget(pc);
             hist->targetProvider = TargetProvider::BTB;
         }
-        if (hist->target)
-            rocket->install(last, *hist->target, brType, inst, hist->rocketWay);
+        if (hist->target) {
+            rocket->install(last, *hist->target, brType, inst,
+                            hist->rocketWay, true);
+        } else if (inst->isIndirectCtrl()) {
+            rocket->unknownTarget();
+        }
     }
     // Only a taken S2 scan marks the prediction entry as a replacement.
     // Without a low-tag match OHToUInt(idxHit) is zero, and MEM uses
@@ -407,6 +418,20 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 
 
 void
+BPredUnit::recordDirection(ThreadID tid, InstSeqNum sn, bool taken)
+{
+    // Direction trains BHT even if there was no redirect. Do not recover
+    // global history or train a target on a correct next PC.
+    for (auto *hist : predHist[tid]) {
+        if (hist->seqNum == sn) {
+            hist->actuallyTaken = taken;
+            return;
+        }
+    }
+    panic("Missing Rocket branch history for sn:%llu", sn);
+}
+
+void
 BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 {
     DPRINTF(Branch, "[tid:%i] Committing branches until "
@@ -429,6 +454,10 @@ BPredUnit::update(const InstSeqNum &done_sn, ThreadID tid)
 void
 BPredUnit::commitBranch(ThreadID tid, PredictorHistory* &hist)
 {
+    if (rocketPackets) {
+        if (auto *rocket = dynamic_cast<RocketBTB *>(btb))
+            rocket->finish(hist->seqNum);
+    }
 
     stats.committed[tid][hist->type]++;
     if (hist->mispredict) {
@@ -515,6 +544,13 @@ BPredUnit::squash(const InstSeqNum &squashed_sn, ThreadID tid)
 void
 BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
 {
+    if (rocketPackets) {
+        auto *rocket = dynamic_cast<RocketBTB *>(btb);
+        // An accepted S2 call/return updates the hardware stack even if
+        // a simultaneous MEM redirect overrides the BTB write port.
+        if (rocket && rocket->discard(history->seqNum) && history->rasHistory)
+            ras->commit(tid, false, history->type, history->rasHistory);
+    }
 
     stats.squashes[tid][history->type]++;
     DPRINTF(Branch, "[tid:%i] [squash sn:%llu] Incorrect: %s\n",
@@ -576,6 +612,10 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
 
     // Squash All Branches AFTER this mispredicted branch
     // First the Prefetch history then the main history.
+    if (rocketPackets) {
+        if (auto *rocket = dynamic_cast<RocketBTB *>(btb))
+            rocket->resolve(squashed_sn, corr_target, actually_taken);
+    }
     squash(squashed_sn, tid);
 
     // If there's a squash due to a syscall, there may not be an entry

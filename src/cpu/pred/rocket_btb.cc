@@ -17,6 +17,7 @@ RocketBTB::RocketBTB(const RocketBTBParams &p) : BranchTargetBuffer(p)
 void
 RocketBTB::memInvalidate()
 {
+    DPRINTF(BTB, "Rocket invalidate mask=%#x\n", active.to_ulong());
     active.reset();
 }
 
@@ -44,6 +45,7 @@ RocketBTB::findWay(Addr last)
         }
     }
     if (matches.count() > 1) {
+        DPRINTF(BTB, "Rocket invalidate mask=%#x\n", matches.to_ulong());
         active &= ~matches;
         return Ways;
     }
@@ -104,18 +106,138 @@ const BTBLookupResult
 RocketBTB::predict(Addr last, BranchType type, bool taken, unsigned &way)
 {
     stats.lookups[type]++;
-    way = findWay(last);
+    const bool overlap = (last & ~Addr(3)) == redirect;
+    redirect = MaxAddr;
+    way = overlap ? readWay : findWay(last);
     if (way == Ways) {
         stats.misses[type]++;
         return {};
     }
     if (taken)
         replace(way);
+    if (overlap)
+        return BTBLookupResult(readTarget.get(), latency);
     auto &entry = entries[way];
     const Addr target = pages[entry.targetPage] | entry.offset;
     if (target != entry.target->instAddr())
         entry.target->set(target);
     return BTBLookupResult(entry.target.get(), latency);
+}
+
+void
+RocketBTB::latchRead(Addr dest)
+{
+    redirect = dest & ~Addr(3);
+    readWay = Ways;
+    const unsigned page = findPage(dest);
+    for (unsigned i = 0; i < Ways; ++i) {
+        const auto &entry = entries[i];
+        if (active[i] && entry.page == page &&
+            entry.tag == (redirect & PageMask)) {
+            readWay = i;
+            set(readTarget, *entry.target);
+            readTarget->set(pages[entry.targetPage] | entry.offset);
+            break;
+        }
+    }
+}
+
+void
+RocketBTB::begin(uint64_t sn)
+{
+    auto &scan = scans.emplace_back();
+    scan.sn = sn;
+    scan.priorPlru = plru;
+    scan.priorActive = active;
+    scan.priorPages = pages;
+    scan.priorValid = pageValid;
+    scan.priorNext = nextPage;
+}
+
+void
+RocketBTB::finish(uint64_t sn)
+{
+    assert(!scans.empty() && scans.front().sn == sn);
+    scans.pop_front();
+}
+
+void
+RocketBTB::restore(Scan &scan)
+{
+    plru = scan.priorPlru;
+    active = scan.priorActive;
+    if (scan.victim != Ways) {
+        pages = scan.priorPages;
+        pageValid = scan.priorValid;
+        nextPage = scan.priorNext;
+        entries[scan.victim] = std::move(scan.displaced);
+        DPRINTF(BTB, "Rocket cancel sn=%llu way=%u plru=%#x\n",
+                scan.sn, scan.victim, plru);
+    }
+}
+
+void
+RocketBTB::resolve(uint64_t sn, const PCStateBase &target, bool taken)
+{
+    redirect = MaxAddr;
+    auto branch = scans.rbegin();
+    while (branch != scans.rend() && branch->sn > sn)
+        ++branch;
+    if (branch == scans.rend() || branch->sn != sn)
+        return;
+
+    // A cold S2 redirect consumes an extra packet. A redirect learned
+    // in S1 does not. MEM correction wins over the simultaneous S2 scan
+    // only when MEM actually owns the BTB port (RocketCore.scala:934).
+    uint64_t age = 0;
+    auto previous = branch;
+    bool wrongPath = false;
+    bool portBusy = taken;
+    for (auto i = branch; i != scans.rbegin(); ) {
+        --i;
+        age += i->sn - previous->sn + (previous->victim != Ways);
+        wrongPath |= previous->unknown;
+        i->keep = !wrongPath && age <= 2;
+        i->collision = age == 2;
+        portBusy |= i->collision && i->keep && i->victim != Ways;
+        // wrong_path disables the frontend scanner, not BTB.scala's
+        // registered S1 response. An earlier taken hit still touches
+        // PLRU. On the write edge the single port gives updates priority.
+        i->keepResponse = age <= 2 || (age == 3 && !portBusy);
+        i->resolved = true;
+        previous = i;
+    }
+    for (auto i = scans.rbegin(); i != branch; ++i) {
+        if (!i->keep) {
+            if (i->keepResponse && i->victim == Ways)
+                break;
+            restore(*i);
+            continue;
+        }
+        if (i->victim != Ways && i->collision) {
+            auto inst = entries[i->victim].inst;
+            restore(*i);
+            if (!taken) {
+                DPRINTF(BTB, "Rocket redirected scan sn=%llu\n", i->sn);
+                install(i->last, target, getBranchType(inst), inst, Ways);
+            }
+        }
+        break;
+    }
+}
+
+bool
+RocketBTB::discard(uint64_t sn)
+{
+    assert(!scans.empty() && scans.back().sn == sn);
+    auto &scan = scans.back();
+    const bool keep = scan.keep;
+    if (!scan.resolved) {
+        redirect = MaxAddr;
+        restore(scan);
+    }
+    scans.pop_back();
+    return keep;
 }
 
 void
@@ -128,10 +250,11 @@ RocketBTB::update(ThreadID tid, Addr pc, const PCStateBase &target,
 
 void
 RocketBTB::install(Addr last, const PCStateBase &target, BranchType type,
-                   StaticInstPtr inst, unsigned way)
+                   StaticInstPtr inst, unsigned way, bool scan)
 {
     stats.updates[type]++;
     const Addr dest = target.instAddr();
+    latchRead(dest);
     unsigned src = findPage(last), dst = findPage(dest);
     unsigned allocated = 0;
     if (src == Pages) {
@@ -155,6 +278,12 @@ RocketBTB::install(Addr last, const PCStateBase &target, BranchType type,
         way = replace();
     replace(way);
     auto &entry = entries[way];
+    if (scan) {
+        auto &pending = scans.back();
+        pending.victim = way;
+        pending.last = last;
+        pending.displaced = std::move(entry);
+    }
     entry.tag = last & PageMask & ~Addr(3);
     entry.slot = (last >> 1) & 1;
     entry.page = src;

@@ -83,7 +83,8 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
       setTraceTimeOnIssue(params.executeSetTraceTimeOnIssue),
       allowEarlyMemIssue(params.executeAllowEarlyMemoryIssue),
       rocketMemory(params.executeRocketMemory),
-      rocketPackets(params.branchPred->usesRocketPackets()),
+      rocketPredictor(params.branchPred->usesRocketPackets() ?
+                      params.branchPred : nullptr),
       noCostFUIndex(fuDescriptions.funcUnits.size() + 1),
       lsq(name_ + ".lsq", name_ + ".dcache_port", cpu_, *this,
           params.executeMaxAccessesInMemory, params.executeMemoryWidth,
@@ -307,6 +308,33 @@ responseLatency(const StaticInstPtr &op, RegVal a, RegVal b)
     return Cycles(66 - (skip ? skip - 1 : 0) + (negA || negB) + negate);
 }
 
+// RISC-V resolves a branch to the same NPC for both outcomes if its
+// displacement equals its length. Only that case needs the comparison
+// here: the ISA execution result otherwise already distinguishes them.
+static bool
+sequentialTaken(const StaticInstPtr &inst, ThreadContext &thread)
+{
+    const uint32_t word = inst->getEMI();
+    auto operand = [&](int i) -> RegVal {
+        const auto &reg = inst->srcRegIdx(i);
+        return reg.is(InvalidRegClass) ? 0 : thread.getReg(reg);
+    };
+    if (inst->size() == 2) {
+        // C.BEQZ and C.BNEZ.
+        return (operand(0) != 0) == bool(word & (1 << 13));
+    }
+    const RegVal a = operand(0), b = operand(1);
+    switch ((word >> 12) & 7) {
+      case 0: return a == b;
+      case 1: return a != b;
+      case 4: return int64_t(a) < int64_t(b);
+      case 5: return int64_t(a) >= int64_t(b);
+      case 6: return a < b;
+      case 7: return a >= b;
+      default: panic("Invalid Rocket branch condition");
+    }
+}
+
 void
 Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
 {
@@ -381,11 +409,17 @@ Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
             inst->pc->instAddr(), target->instAddr(), *inst);
 
         reason = BranchData::UnpredictedBranch;
-    } else if (rocketPackets && inst->triedToPredict &&
+    } else if (rocketPredictor && inst->triedToPredict &&
                inst->staticInst->isCondCtrl()) {
         // MEM trains every conditional, including correct fallthroughs.
         // Notify Fetch2 now without changing the fetch stream.
         reason = BranchData::CorrectlyPredictedBranch;
+        if (inst->staticInst->isDirectCtrl() &&
+            inst->staticInst->branchTarget(*inst->pc)->instAddr() ==
+                target->instAddr()) {
+            rocketPredictor->recordDirection(inst->id.threadId,
+                inst->id.fetchSeqNum, sequentialTaken(inst->staticInst, *thread));
+        }
     } else {
         /* No branch at all */
         reason = BranchData::NoBranch;

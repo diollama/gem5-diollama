@@ -81,6 +81,7 @@ class BPredUnit : public SimObject
     BPredUnit(const Params &p);
 
     bool usesRocketPackets() const { return rocketPackets; }
+    void recordDirection(ThreadID tid, InstSeqNum sn, bool taken);
 
     void regProbePoints() override;
 

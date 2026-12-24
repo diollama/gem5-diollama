@@ -30,7 +30,7 @@ advance(uint8_t history, bool taken)
 } // anonymous namespace
 
 RocketBHT::RocketBHT(const RocketBHTParams &p)
-    : ConditionalPredictor(p), history(p.numThreads)
+    : ConditionalPredictor(p), hashHistory(p.hashHistory), history(p.numThreads)
 {
     fatal_if(p.numEntries != table.size() || p.historyBits != 8 ||
              p.counterBits != 1 || !p.speculativeHistUpdate,
@@ -43,7 +43,7 @@ RocketBHT::lookup(ThreadID tid, Addr packet, void *&state)
     // Fetch2 supplies a decoded S2 packet. Its S1 read overlapped the
     // preceding packet's S2 advance, before that shift became visible.
     const auto sampled = history[tid].read(curTick(), packet);
-    const auto index = rocketIndex(packet, sampled);
+    const auto index = rocketIndex(packet, hashHistory ? sampled : 0);
     const bool direction = table[index];
     state = new Snapshot{packet, sampled, true, direction, history[tid]};
     DPRINTF(Branch, "BHT lookup packet=%#x history=%u index=%u value=%u\n",
@@ -104,7 +104,8 @@ RocketBHT::update(ThreadID tid, Addr pc, bool taken, void *&state,
         return;
     }
     if (snapshot->conditional) {
-        const auto index = rocketIndex(snapshot->packet, snapshot->history);
+        const auto index = rocketIndex(snapshot->packet,
+                                       hashHistory ? snapshot->history : 0);
         table[index] = taken;
         DPRINTF(Branch, "BHT write packet=%#x history=%u index=%u value=%u\n",
                 snapshot->packet, unsigned(snapshot->history), index, taken);

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <bitset>
+#include <deque>
 
 #include "cpu/pred/btb.hh"
 #include "params/RocketBTB.hh"
@@ -24,8 +25,13 @@ class RocketBTB : public BranchTargetBuffer
 
     const BTBLookupResult predict(Addr last, BranchType type, bool taken,
                                   unsigned &way);
+    void begin(uint64_t sn);
+    void unknownTarget() { scans.back().unknown = true; }
+    void finish(uint64_t sn);
+    void resolve(uint64_t sn, const PCStateBase &target, bool taken);
+    bool discard(uint64_t sn);
     void install(Addr last, const PCStateBase &target, BranchType type,
-                 StaticInstPtr inst, unsigned way);
+                 StaticInstPtr inst, unsigned way, bool scan = false);
 
   private:
     static constexpr unsigned Pages = 6;
@@ -48,6 +54,33 @@ class RocketBTB : public BranchTargetBuffer
     unsigned nextPage = 0;
     uint32_t plru = 0;
 
+    // Fetch2 may run beyond the two packets between ID and MEM. Keep
+    // only the overwritten way and page metadata, not a second BTB.
+    struct Scan
+    {
+        uint64_t sn;
+        uint32_t priorPlru;
+        std::bitset<Ways> priorActive;
+        std::array<Addr, Pages> priorPages;
+        std::bitset<Pages> priorValid;
+        unsigned priorNext;
+        unsigned victim = Ways;
+        Entry displaced;
+        Addr last = 0;
+        bool keep = false;
+        bool keepResponse = false;
+        bool unknown = false;
+        bool resolved = false;
+        bool collision = false;
+    };
+    std::deque<Scan> scans;
+
+    // The redirected packet's S1 read overlaps the pipelined BTB write.
+    Addr redirect = MaxAddr;
+    unsigned readWay = Ways;
+    std::unique_ptr<PCStateBase> readTarget;
+    void restore(Scan &scan);
+    void latchRead(Addr dest);
     unsigned findPage(Addr pc) const;
     unsigned findWay(Addr last);
     unsigned replace(unsigned touch = Ways);

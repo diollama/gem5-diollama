@@ -336,6 +336,7 @@ class RocketBHT(ConditionalPredictor):
     numEntries = Param.Unsigned(512, "Rocket BHT entries")
     counterBits = Param.Unsigned(1, "Last direction per entry")
     historyBits = Param.Unsigned(8, "Speculative direction history")
+    hashHistory = Param.Bool(True, "XOR the history fold into the packet index")
 
 
 class LocalBP(ConditionalPredictor):
