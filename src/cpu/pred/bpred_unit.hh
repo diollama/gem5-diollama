@@ -81,6 +81,22 @@ class BPredUnit : public SimObject
     BPredUnit(const Params &p);
 
     bool usesRocketPackets() const { return rocketPackets; }
+    struct PacketScan
+    {
+        bool secondValid = false;
+        bool wrongPath = false;
+        bool upperTaken = false;
+        Addr rasPC = MaxAddr;
+        Addr returnTarget = MaxAddr;
+    };
+    bool packetHit(Addr packet) const;
+    void endPacketCycle();
+    bool packetTaken(ThreadID tid, Addr packet) const;
+    void scanStack(ThreadID tid, PacketScan &scan, const PCStateBase &pc,
+                   Addr start, Addr link, bool call);
+    void killedPacket(ThreadID tid, InstSeqNum sn, Addr packet);
+    void discardAcceptedPackets(ThreadID tid);
+    void clearPacket(InstSeqNum sn, const PCStateBase &next, StaticInstPtr op);
     void recordDirection(ThreadID tid, InstSeqNum sn, bool taken);
 
     void regProbePoints() override;
@@ -382,7 +398,8 @@ class BPredUnit : public SimObject
      */
     Prediction predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
                        PCStateBase &pc, ThreadID tid,
-                       PredictorHistory *&bpu_history);
+                       PredictorHistory *&bpu_history,
+                       const PacketScan *scan = nullptr);
 
     /**
      * Squashes a particular branch instance. Reverts

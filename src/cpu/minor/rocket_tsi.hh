@@ -30,6 +30,8 @@ class RocketTsiRP : public replacement_policy::Random
 class RocketTsiCache : public Cache
 {
     const std::string image;
+    const bool bootRom;
+    void loadImage();
     void transfer(Addr addr, unsigned size, bool write);
     void loadRange(Addr addr, Addr size);
 

@@ -37,6 +37,7 @@
 
 #include "cpu/minor/fetch2.hh"
 
+#include <cstring>
 #include <string>
 
 #include "arch/generic/decoder.hh"
@@ -108,6 +109,8 @@ void
 Fetch2::popInput(ThreadID tid)
 {
     if (!inputBuffer[tid].empty()) {
+        if (branchPredictor.usesRocketPackets())
+            fetchInfo[tid].scans.pop_front();
         inputBuffer[tid].front().freeLine();
         inputBuffer[tid].pop();
     }
@@ -183,8 +186,77 @@ Fetch2::updateBranchPrediction(const BranchData &branch)
             *inst, *branch.target);
         branchPredictor.squash(inst->id.fetchSeqNum,
             *branch.target, true, inst->id.threadId);
+        if (branchPredictor.usesRocketPackets())
+            branchPredictor.update(inst->id.fetchSeqNum, inst->id.threadId);
         break;
     }
+}
+
+// Rocket's MEM CFI set contains branches, JAL and JALR only.  A
+// serializing xRET changes privilege and redirects at WB, not via RAS.
+static bool
+privilegedReturn(const StaticInstPtr &inst)
+{
+    return inst->isReturn() && inst->isSerializeAfter();
+}
+
+const PCStateBase *
+Fetch2::predictPacket(const ForwardLineData &line)
+{
+    const auto tid = line.id.threadId;
+    auto &info = fetchInfo[tid];
+    if (!branchPredictor.usesRocketPackets() || line.lineWidth != 4 ||
+        line.fetchAddr != line.lineBaseAddr || info.response)
+        return nullptr;
+
+    // IBuf.scala: a residual high halfword can be consumed while the
+    // next packet already steers S1. Reserve its sequence number, but
+    // never look past a partial RVI or an earlier control instruction.
+    auto sequence = info.fetchSeqNum;
+    if (const auto *prior = getInput(tid)) {
+        if (!info.havePC || prior->isFault() || prior->lineWidth != 4 ||
+            prior->id.streamSeqNum != line.id.streamSeqNum ||
+            prior->id.predictionSeqNum != line.id.predictionSeqNum ||
+            prior->id.lineSeqNum + 1 != line.id.lineSeqNum ||
+            prior->lineBaseAddr + 4 != line.fetchAddr ||
+            info.pc->instAddr() + 2 != line.fetchAddr)
+            return nullptr;
+        uint16_t half;
+        std::memcpy(&half, prior->line + 2, sizeof(half));
+        const unsigned quadrant = half & 3;
+        const unsigned funct3 = half >> 13;
+        if (quadrant == 3 || (quadrant == 1 && funct3 >= 5) ||
+            (quadrant == 2 && funct3 == 4 && !(half & 0x7c)))
+            return nullptr;
+        ++sequence;
+    } else if (info.havePC && info.pc->instAddr() != line.fetchAddr) {
+        return nullptr;
+    }
+
+    // S1 can steer the next request before this packet reaches Fetch2.
+    // Only use an intact BTB instruction: a straddling or partial word
+    // must be assembled by the decoder before it can be scanned.
+    uint32_t word;
+    std::memcpy(&word, line.line, sizeof(word));
+    if ((word & 3) != 3)
+        return nullptr;
+    auto inst = branchPredictor.BTBGetInst(tid, line.fetchAddr + 2);
+    if (!inst || inst->size() != 4 || uint32_t(inst->getEMI()) != word ||
+        !inst->isControl() || privilegedReturn(inst))
+        return nullptr;
+    auto &response = info.response;
+    response = new MinorDynInst(inst, line.id);
+    response->id.fetchSeqNum = sequence;
+    set(response->pc, info.havePC ? *info.pc : *line.pc);
+    response->pc->set(line.fetchAddr);
+    auto next = std::unique_ptr<PCStateBase>(response->pc->clone());
+    response->predictedTaken =
+        branchPredictor.predict(inst, sequence, *next, tid).taken;
+    if (response->predictedTaken)
+        response->predictedTarget = std::move(next);
+    DPRINTF(Fetch, "Rocket S1 sn=%llu pc=%#x taken=%d\n",
+            sequence, line.fetchAddr, response->predictedTaken);
+    return response->predictedTarget.get();
 }
 
 void
@@ -193,6 +265,11 @@ Fetch2::predictBranch(MinorDynInstPtr inst, BranchData &branch)
     Fetch2ThreadInfo &thread = fetchInfo[inst->id.threadId];
 
     assert(!inst->predictedTaken);
+    if (branchPredictor.usesRocketPackets() &&
+        privilegedReturn(inst->staticInst))
+        return;
+
+    bool scan = false;
 
     /* Skip non-control/sys call instructions */
     if (inst->staticInst->isControl() || inst->staticInst->isSyscall()){
@@ -204,12 +281,22 @@ Fetch2::predictBranch(MinorDynInstPtr inst, BranchData &branch)
         DPRINTF(Branch, "Trying to predict for inst: %s\n", *inst);
 
         cpu.fetchStats[inst->id.threadId]->numBranches++;
-        if (branchPredictor
-                .predict(inst->staticInst, inst->id.fetchSeqNum, *inst_pc,
-                         inst->id.threadId)
-                .taken) {
+        if (branchPredictor.usesRocketPackets()) {
+            branch_prediction::BPredUnit::PredictorHistory *history = nullptr;
+            inst->predictedTaken = branchPredictor.predict(inst->staticInst,
+                inst->id.fetchSeqNum, *inst_pc, inst->id.threadId, history,
+                &thread.scans.front()).taken;
+            branchPredictor.insertPredictorHistory(inst->id.threadId, history);
+            // The S2 scanner kills S1 even when the decoded direct target
+            // equals the sequential PC. This is not a MEM misprediction.
+            scan = !history->btbHit && history->condPred &&
+                   inst->staticInst->isDirectCtrl();
+        } else {
+            inst->predictedTaken = branchPredictor.predict(inst->staticInst,
+                inst->id.fetchSeqNum, *inst_pc, inst->id.threadId).taken;
+        }
+        if (inst->predictedTaken || scan) {
             set(branch.target, *inst_pc);
-            inst->predictedTaken = true;
             set(inst->predictedTarget, inst_pc);
         }
     } else {
@@ -217,7 +304,7 @@ Fetch2::predictBranch(MinorDynInstPtr inst, BranchData &branch)
     }
 
     /* If we predict taken, set branch and update sequence numbers */
-    if (inst->predictedTaken) {
+    if (inst->predictedTaken || scan) {
         /* Update the predictionSeqNum and remember the streamSeqNum that it
          *  was associated with */
         thread.expectedStreamSeqNum = inst->id.streamSeqNum;
@@ -238,19 +325,34 @@ Fetch2::predictBranch(MinorDynInstPtr inst, BranchData &branch)
     }
 }
 
-void
-Fetch2::evaluate()
+const PCStateBase *
+Fetch2::partialReplayPC(ThreadID tid, Addr packet)
 {
-    /* Push input onto appropriate input buffer */
-    if (!inp.outputWire->isBubble())
-        inputBuffer[inp.outputWire->id.threadId].setTail(*inp.outputWire);
+    // IBuf.scala:82,92. A replay on the high half of an instruction
+    // restarts at the buffered low half, not the failing packet address.
+    auto &info = fetchInfo[tid];
+    if (!info.havePC || !inputBuffer[tid].empty() ||
+        (packet & 3) || info.pc->instAddr() + 2 != packet)
+        return nullptr;
 
-    ForwardInstData &insts_out = *out.inputWire;
-    BranchData prediction;
-    BranchData &branch_inp = *branchInp.outputWire;
+    // Re-enter through the normal redirected-upper-half decoder reset.
+    info.havePC = false;
+    return info.pc.get();
+}
 
-    assert(insts_out.isBubble());
+void
+Fetch2::invalidatePacket(const MinorDynInstPtr &inst)
+{
+    if (!inputBuffer[inst->id.threadId].empty())
+        return;
+    auto next = std::unique_ptr<PCStateBase>(inst->pc->clone());
+    inst->staticInst->advancePC(*next);
+    branchPredictor.clearPacket(inst->id.fetchSeqNum, *next, inst->staticInst);
+}
 
+void
+Fetch2::resolveBranch(const BranchData &branch_inp)
+{
     /* React to branches from Execute to update local branch prediction
      *  structures */
     updateBranchPrediction(branch_inp);
@@ -258,11 +360,119 @@ Fetch2::evaluate()
     /* If a branch arrives, don't try and do anything about it.  Only
      *  react to your own predictions */
     if (branch_inp.isStreamChange()) {
+        auto &pending = fetchInfo[branch_inp.threadId].response;
+        if (pending) {
+            if (!pending->triedToPredict)
+                branchPredictor.squash(pending->id.fetchSeqNum - 1,
+                                       branch_inp.threadId);
+            pending = nullptr;
+        }
+        // A memory retry carries a bubble, not a predicted branch.
+        // Drop the unconsumed S1 above first; older accepted scans keep
+        // their frontend effects but must never train on a later commit.
+        if (branchPredictor.usesRocketPackets() &&
+            (!branch_inp.isBranch() ||
+             (branch_inp.reason == BranchData::UnpredictedBranch &&
+              !branch_inp.inst->triedToPredict)))
+            branchPredictor.discardAcceptedPackets(branch_inp.threadId);
         DPRINTF(Fetch, "Dumping all input as a stream changing branch"
             " has arrived\n");
         dumpAllInput(branch_inp.threadId);
+        fetchInfo[branch_inp.threadId].wrongPath = false;
+        fetchInfo[branch_inp.threadId].nextHalf = MaxAddr;
         fetchInfo[branch_inp.threadId].havePC = false;
     }
+}
+
+void
+Fetch2::acceptPacket(const ForwardLineData &line)
+{
+    const auto tid = line.id.threadId;
+    auto &info = fetchInfo[tid];
+    auto &slots = info.scans;
+    DPRINTF(Fetch, "Rocket FQ pc=%#x occupied=%u\n", line.fetchAddr,
+            unsigned(slots.size()));
+    const bool second = slots.size() >= 2;
+    auto &scan = slots.emplace_back();
+    scan.secondValid = second;
+    scan.wrongPath = info.wrongPath;
+    const bool partial = info.nextHalf == line.fetchAddr;
+    info.nextHalf = MaxAddr;
+    if (line.isFault() || line.lineWidth != 4 || info.wrongPath)
+        return;
+
+    // Frontend.scanInsns: scan the two halfwords in order. A 32-bit
+    // instruction belongs to the packet carrying its last halfword.
+    // Even an S1 hit must pass this gate. The scalar decoder may still
+    // own a preceding halfword; feeding it here would corrupt its state.
+    uint16_t halves[2];
+    std::memcpy(halves, line.line, sizeof(halves));
+    bool pending = partial;
+    bool lowerBranch = false;
+    for (unsigned i = (line.fetchAddr >> 1) & 1; i < 2; ++i) {
+        const Addr pc = line.lineBaseAddr + 2 * i;
+        const unsigned bits = halves[i];
+        bool call, ret, indirect;
+        const Addr start = pending ? pc - 2 : pc;
+        if (pending) {
+            pending = false;
+            const unsigned word = (bits << 16) | info.lowHalf;
+            if (i == 0 && (word & 127) == 0x63) {
+                if (branchPredictor.packetTaken(tid, line.lineBaseAddr))
+                    return;
+                lowerBranch = true;
+            }
+            indirect = (word & 127) == 0x67;
+            if (!indirect && (word & 127) != 0x6f)
+                continue;
+            call = word & 0x80;
+            ret = indirect && !call && ((word >> 15) & 27) == 1;
+        } else if ((bits & 3) == 3) {
+            info.lowHalf = bits;
+            pending = true;
+            continue;
+        } else {
+            if (i == 0 && (bits & 0xc003) == 0xc001) {
+                if (branchPredictor.packetTaken(tid, line.lineBaseAddr))
+                    return;
+                lowerBranch = true;
+            }
+            if ((bits & 0xe003) == 0xa001) {
+                scan.upperTaken = lowerBranch;
+                return;
+            }
+            if ((bits & 0xe07f) != 0x8002 || !(bits & 0xf80))
+                continue;
+            indirect = true;
+            call = bits & 0x1000;
+            ret = !call && ((bits >> 7) & 27) == 1;
+        }
+
+        scan.upperTaken = lowerBranch;
+        if (call || ret)
+            branchPredictor.scanStack(tid, scan, *line.pc, start, pc + 2, call);
+        if (indirect && scan.returnTarget == MaxAddr &&
+            (lowerBranch || !branchPredictor.packetHit(pc)))
+            info.wrongPath = true;
+        return;
+    }
+    if (pending)
+        info.nextHalf = line.lineBaseAddr + 4;
+}
+
+void
+Fetch2::evaluate()
+{
+    if (!inp.outputWire->isBubble()) {
+        const auto tid = inp.outputWire->id.threadId;
+        if (branchPredictor.usesRocketPackets())
+            acceptPacket(*inp.outputWire);
+        inputBuffer[tid].setTail(*inp.outputWire);
+    }
+
+    ForwardInstData &insts_out = *out.inputWire;
+    BranchData prediction;
+    resolveBranch(*branchInp.outputWire);
 
     assert(insts_out.isBubble());
     /* Even when blocked, clear out input lines with the wrong
@@ -328,6 +538,15 @@ Fetch2::evaluate()
              *  issues */
             bool set_pc =
                 fetch_info.lastStreamSeqNum != line_in->id.streamSeqNum;
+
+            // IBuf.scala: a redirected upper halfword has no buffered
+            // predecessor. If it starts a 32-bit instruction, only its
+            // low half can enter IBuf in this cycle, even with another
+            // FQ packet queued. Sequential straddles already have a tail.
+            const bool upperEntry = branchPredictor.usesRocketPackets() &&
+                (!fetch_info.havePC || set_pc) && !line_in->isFault() &&
+                line_in->lineWidth == 4 &&
+                line_in->fetchAddr == line_in->lineBaseAddr + 2;
 
             if (!discard_line && (!fetch_info.havePC || set_pc)) {
                 /* Set the inputIndex to be the MachInst-aligned offset
@@ -461,7 +680,21 @@ Fetch2::evaluate()
 
                     /* Predict any branches and issue a branch if
                      *  necessary */
-                    predictBranch(dyn_inst, prediction);
+                    auto &response = fetch_info.response;
+                    if (response && response->id.lineSeqNum ==
+                        dyn_inst->id.lineSeqNum) {
+                        assert(response->id.fetchSeqNum == dyn_inst->id.fetchSeqNum);
+                        if (!response->triedToPredict)
+                            cpu.fetchStats[tid]->numBranches++;
+                        dyn_inst->triedToPredict = true;
+                        dyn_inst->predictedTaken = response->predictedTaken;
+                        dyn_inst->predictedTarget = std::move(response->predictedTarget);
+                        if (dyn_inst->predictedTaken)
+                            fetch_info.havePC = false;
+                        response = nullptr;
+                    } else {
+                        predictBranch(dyn_inst, prediction);
+                    }
                 } else {
                     DPRINTF(Fetch, "Inst not ready yet\n");
                 }
@@ -525,7 +758,8 @@ Fetch2::evaluate()
                 line_in = NULL;
             }
 
-            if (!line_in && processMoreThanOneInput) {
+            if (!line_in && processMoreThanOneInput &&
+                !(upperEntry && !discard_line && !dyn_inst)) {
                 DPRINTF(Fetch, "Wrapping\n");
                 line_in = getInput(tid);
             }
@@ -536,6 +770,42 @@ Fetch2::evaluate()
     }
     if (tid == InvalidThreadID) {
         assert(insts_out.isBubble());
+    }
+
+    // Frontend.scanInsns runs on FQ enqueue, not on IBuf consumption.
+    // A buffered compressed tail can occupy the scalar decoder while a
+    // complete conditional packet enters S2. Its advance survives a WB
+    // flush, even if the packet never reaches ID. Reuse that prediction
+    // when consuming it, just like a pending S1 BTB response.
+    if (branchPredictor.usesRocketPackets() && prediction.isBubble() &&
+        !inp.outputWire->isBubble() && tid != InvalidThreadID) {
+        auto &info = fetchInfo[tid];
+        const auto *line = getInput(tid);
+        if (line && !info.response && info.havePC && !info.inputIndex &&
+            !line->isFault() && line->lineWidth == 4 &&
+            line->id.lineSeqNum == inp.outputWire->id.lineSeqNum &&
+            line->id.streamSeqNum == info.lastStreamSeqNum &&
+            line->id.predictionSeqNum == info.predictionSeqNum &&
+            line->fetchAddr == line->lineBaseAddr &&
+            line->fetchAddr == info.pc->instAddr() &&
+            (line->line[0] & 0x7f) == 0x63) {
+            auto *decoder = cpu.getContext(tid)->getDecoderPtr();
+            auto pc = std::unique_ptr<PCStateBase>(info.pc->clone());
+            assert(!decoder->instReady());
+            std::memcpy(decoder->moreBytesPtr(), line->line, 4);
+            decoder->moreBytes(*pc, line->fetchAddr);
+            auto inst = decoder->decode(*pc);
+            if (inst && inst->isCondCtrl()) {
+                info.response = new MinorDynInst(inst, line->id);
+                info.response->id.fetchSeqNum = info.fetchSeqNum;
+                set(info.response->pc, *pc);
+                predictBranch(info.response, prediction);
+                // The packet causing the redirect is still in the FQ.
+                // Only subsequent packets belong to the killed path.
+                inputBuffer[tid].front().id.predictionSeqNum =
+                    info.predictionSeqNum;
+            }
+        }
     }
     /** Reserve a slot in the next stage and output data */
     *predictionOut.inputWire = prediction;
@@ -597,6 +867,9 @@ Fetch2::getScheduledThread()
 bool
 Fetch2::isDrained()
 {
+    for (const auto &info : fetchInfo)
+        if (info.response)
+            return false;
     for (const auto &buffer : inputBuffer) {
         if (!buffer.empty())
             return false;

@@ -72,6 +72,13 @@ BPredUnit::BPredUnit(const Params &params)
       iPred(params.indirectBranchPred),
       stats(this)
 {
+    if (rocketPackets) {
+        auto *bht = dynamic_cast<RocketBHT *>(cPred);
+        fatal_if(!bht || !dynamic_cast<RocketBTB *>(btb) ||
+                 iPred || overridingCPred,
+                 "Rocket packet mode requires RocketBHT/BTB without overrides");
+        bht->usePacketTiming();
+    }
 }
 
 
@@ -125,9 +132,53 @@ BPredUnit::insertPredictorHistory(ThreadID tid, PredictorHistory *&bpu_history)
     predHist[tid].push_front(bpu_history);
 }
 
+bool
+BPredUnit::packetHit(Addr packet) const
+{
+    const auto *rocket = dynamic_cast<const RocketBTB *>(btb);
+    return rocket && rocket->packetHit(packet);
+}
+
+void
+BPredUnit::endPacketCycle()
+{
+    if (auto *rocket = dynamic_cast<RocketBTB *>(btb))
+        rocket->endPacketCycle();
+}
+
+bool
+BPredUnit::packetTaken(ThreadID tid, Addr packet) const
+{
+    const auto *bht = dynamic_cast<const RocketBHT *>(cPred);
+    return bht && bht->packetTaken(tid, packet);
+}
+
+void
+BPredUnit::scanStack(ThreadID tid, PacketScan &scan, const PCStateBase &pc,
+                     Addr start, Addr link, bool call)
+{
+    // BTB.scala:333-339. An accepted frontend operation is final, even
+    // when a WB replay discards the packet before scalar decode.
+    if (!ras)
+        return;
+    scan.rasPC = start;
+    void *history = nullptr;
+    if (call) {
+        std::unique_ptr<PCStateBase> next(pc.clone());
+        next->set(link);
+        ras->push(tid, *next, history);
+    } else if (auto *target = ras->pop(tid, history)) {
+        scan.returnTarget = target->instAddr();
+    }
+    if (history)
+        ras->commit(tid, false, call ? BranchType::CallIndirect :
+                    BranchType::Return, history);
+}
+
 Prediction
 BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
-                   PCStateBase &pc, ThreadID tid, PredictorHistory *&hist)
+                   PCStateBase &pc, ThreadID tid, PredictorHistory *&hist,
+                   const PacketScan *scan)
 {
     assert(hist == nullptr);
 
@@ -215,9 +266,15 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     const Addr last = rocket ? hist->pc + inst->size() - 2 : hist->pc;
     if (rocket)
         rocket->begin(seqNum);
-    BTBLookupResult btb_res = rocket ?
-        rocket->predict(last, brType, hist->condPred, hist->rocketWay) :
+    // A not-taken lower slot and the following compressed jump share
+    // one read. The upper instruction is not the middle of an RVI.
+    const bool upper = rocket && scan && scan->upperTaken && (last & 2);
+    BTBLookupResult btb_res = upper ? BTBLookupResult{} : rocket ?
+        rocket->predict(last, brType, hist->condPred, hist->rocketWay,
+                        inst->size() == 2, !scan) :
         btb->lookup(tid, pc.instAddr(), brType);
+    if (upper)
+        hist->rocketWay = RocketBTB::Ways;
     const PCStateBase *btb_target = btb_res.target;
     if (rocket) {
         DPRINTF(Branch, "Rocket response sn=%llu last=%#x way=%u target=%#x\n",
@@ -257,7 +314,22 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * Return: pop the the return address from the
      *    top of the RAS.
      */
-    if (ras && branch_detected) {
+    if (rocket && scan && scan->rasPC == hist->pc) {
+        if (scan->returnTarget != MaxAddr) {
+            set(hist->target, pc);
+            hist->target->set(scan->returnTarget);
+            hist->targetProvider = TargetProvider::RAS;
+        }
+    } else if (rocket) {
+        // S1 can steer a return but cannot mutate the stack. Only
+        // Frontend.scala:268 (accepted S2, !wrong_path) writes it.
+        if (!scan && ras && branch_detected && inst->isReturn()) {
+            if (const auto *top = ras->peek(tid)) {
+                set(hist->target, *top);
+                hist->targetProvider = TargetProvider::RAS;
+            }
+        }
+    } else if (ras && branch_detected) {
         if (inst->isCall()) {
             // In case of a call build the return address and
             // push it to the RAS.
@@ -334,11 +406,12 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
             hist->target = inst->branchTarget(pc);
             hist->targetProvider = TargetProvider::BTB;
         }
-        if (hist->target) {
+        // Frontend.scala:312-319 gates only the S2 write. Steering
+        // and the MEM port remain independent of the FQ mask.
+        if ((!scan || (!scan->secondValid && !scan->wrongPath)) &&
+            hist->target) {
             rocket->install(last, *hist->target, brType, inst,
                             hist->rocketWay, true);
-        } else if (inst->isIndirectCtrl()) {
-            rocket->unknownTarget();
         }
     }
     // Only a taken S2 scan marks the prediction entry as a replacement.
@@ -346,6 +419,10 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     // that response slot for an unpredicted taken conditional.
     if (rocket && !hist->btbHit && !hist->condPred)
         hist->rocketWay = 0;
+    // Frontend.scala:330-336 sets the replacement sentinel on the
+    // entire response, including the lower branch's MEM prediction.
+    if (rocket && scan && scan->upperTaken && !(last & 2) && !hist->condPred)
+        hist->rocketWay = RocketBTB::Ways;
 
     /** ----------------------------------------------
      * Fallthrough
@@ -356,8 +433,28 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
      * */
     if (hist->targetProvider == TargetProvider::NoTarget) {
         set(hist->target, pc);
-        inst->advancePC(*hist->target);
-        hist->predTaken = false;
+        if (rocket && !hist->btbHit && hist->condPred &&
+            inst->isIndirectCtrl()) {
+            // Frontend.scala:123-146,263-269,326-337. A targetless
+            // JALR still kills S1. Use that packet's predicted NPC.
+            // A killed S1 read never advances history or pushes a link.
+            const Addr s1 = (last & ~Addr(3)) + 4;
+            const unsigned way = rocket->nextPacketWay(s1);
+            const auto next = rocket->packetInst(way);
+            bool taken = bool(next);
+            if (next && next->isCondCtrl()) {
+                void *snapshot = nullptr;
+                taken = cPred->lookup(tid, s1, snapshot).taken;
+                cPred->squash(tid, snapshot);
+            }
+            hist->target->set(rocket->unknownTarget(s1, way, taken));
+            hist->predTaken = true;
+            DPRINTF(Branch, "Rocket S2 unknown sn=%llu s1=%#x npc=%#x\n",
+                    seqNum, s1, hist->target->instAddr());
+        } else {
+            inst->advancePC(*hist->target);
+            hist->predTaken = false;
+        }
     }
     // A predicted conditional edge to the sequential address does not
     // redirect the stream. Rocket recovers on wrong NPC, not direction.
@@ -393,7 +490,10 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     cPred->updateHistories(tid, hist->pc, hist->uncond, hist->predTaken,
                            hist->target->instAddr(), hist->inst,
                            hist->bpHistory);
-    if (rocket && hist->btbHit && !hist->uncond && hist->condPred) {
+    // The next S1 packet samples history before this S2 advance. It
+    // can be the sequential packet as well as a taken BTB target. Only
+    // a taken S2 scan on a miss interposes a bubble between the reads.
+    if (rocket && !hist->uncond && (hist->btbHit || !hist->condPred)) {
         if (auto *bht = dynamic_cast<RocketBHT *>(cPred))
             bht->forwardTarget(tid, hist->target->instAddr());
     }
@@ -416,6 +516,55 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
     };
 }
 
+
+void
+BPredUnit::discardAcceptedPackets(ThreadID tid)
+{
+    auto *rocket = dynamic_cast<RocketBTB *>(btb);
+    auto *bht = dynamic_cast<RocketBHT *>(cPred);
+    if (!rocketPackets || !rocket || !bht || iPred || overridingCPred)
+        return;
+
+    // In-order WB has already retired all older branches. Frontend
+    // enqueues are not undone, but none of these younger instructions
+    // can generate RocketCore's mem_reg_valid && !take_pc_wb update.
+    auto &queue = predHist[tid];
+    while (!queue.empty()) {
+        auto *hist = queue.back();
+        DPRINTF(Branch, "[tid:%i, WB replay] Removing history for "
+                "sn:%llu, PC:%#x\n", tid, hist->seqNum, hist->pc);
+        rocket->finish(hist->seqNum);
+        bht->discardAccepted(tid, hist->bpHistory);
+        if (hist->rasHistory)
+            ras->commit(tid, false, hist->type, hist->rasHistory);
+        stats.squashes[tid][hist->type]++;
+        delete hist;
+        queue.pop_back();
+    }
+}
+
+void
+BPredUnit::killedPacket(ThreadID tid, InstSeqNum sn, Addr packet)
+{
+    if (!rocketPackets)
+        return;
+    auto *rocket = dynamic_cast<RocketBTB *>(btb);
+    auto *bht = dynamic_cast<RocketBHT *>(cPred);
+    if (rocket && bht)
+        rocket->killedRead(sn, packet, bht->packetTaken(tid, packet));
+}
+
+void
+BPredUnit::clearPacket(InstSeqNum sn, const PCStateBase &next, StaticInstPtr op)
+{
+    if (auto *rocket = dynamic_cast<RocketBTB *>(btb)) {
+        const Addr last = next.instAddr() - 2;
+        unsigned way = rocket->nextPacketWay(last);
+        if (way == RocketBTB::Ways)
+            way = 0;
+        rocket->install(last, next, BranchType::NoBranch, op, way, false, sn);
+    }
+}
 
 void
 BPredUnit::recordDirection(ThreadID tid, InstSeqNum sn, bool taken)
@@ -546,10 +695,8 @@ BPredUnit::squashHistory(ThreadID tid, PredictorHistory* &history)
 {
     if (rocketPackets) {
         auto *rocket = dynamic_cast<RocketBTB *>(btb);
-        // An accepted S2 call/return updates the hardware stack even if
-        // a simultaneous MEM redirect overrides the BTB write port.
-        if (rocket && rocket->discard(history->seqNum) && history->rasHistory)
-            ras->commit(tid, false, history->type, history->rasHistory);
+        if (rocket)
+            rocket->discard(history->seqNum);
     }
 
     stats.squashes[tid][history->type]++;
@@ -676,7 +823,7 @@ BPredUnit::squash(const InstSeqNum &squashed_sn,
         }
 
         // Correct RAS ---------------------------------
-        if (ras) {
+        if (ras && !rocketPackets) {
             // The branch was taken and the RAS was not updated.
             // In case of call or return that needs to be fixed.
             if (actually_taken && (hist->rasHistory == nullptr)) {

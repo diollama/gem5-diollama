@@ -5,6 +5,7 @@
 
 #include "base/loader/object_file.hh"
 #include "base/trace.hh"
+#include "cpu/thread_context.hh"
 #include "debug/RocketTsi.hh"
 #include "mem/cache/tags/base.hh"
 #include "params/RocketTsiCache.hh"
@@ -21,7 +22,7 @@ RocketTsiRP::RocketTsiRP(const RocketTsiRPParams &p)
 {
     // Before the MSIP, the waiting hart refills one boot ROM line.
     // The ROM isn't in the semihosted address map.
-    if (instruction)
+    if (instruction && !p.boot_rom)
         advance();
 }
 
@@ -55,7 +56,7 @@ RocketTsiRP::getVictim(const ReplacementCandidates &ways) const
 }
 
 RocketTsiCache::RocketTsiCache(const RocketTsiCacheParams &p)
-    : Cache(p), image(p.tsi_image)
+    : Cache(p), image(p.tsi_image), bootRom(p.boot_rom)
 {}
 
 void
@@ -115,6 +116,25 @@ RocketTsiCache::startup()
 {
     Cache::startup();
     fatal_if(curTick() != 0 || blkSize != 64, "TSI requires a fresh 64B system");
+    if (!bootRom) {
+        loadImage();
+        return;
+    }
+    // Functional bootstrap, not serial-link timing. Separate reset and
+    // completion so the hart runs the waiting path before MSIP arrives.
+    schedule(new EventFunctionWrapper([this] {
+        fatal_if(system->threads[0]->status() != ThreadContext::Suspended,
+                 "ROM did not reach WFI before loader completion");
+        loadImage();
+        const uint8_t msip[] = {1, 0, 0, 0};
+        system->physProxy.writeBlob(0x2000000, msip, sizeof(msip));
+        inform("TSI completed, MSIP posted at %llu", curTick());
+    }, name() + ".finishLoading", true), clockEdge(Cycles(1024)));
+}
+
+void
+RocketTsiCache::loadImage()
+{
     std::unique_ptr<loader::ObjectFile> elf(loader::createObjectFile(image));
     fatal_if(!elf, "Cannot load TSI reference ELF %s", image);
     // ElfObject splits PT_LOAD into file bytes and zero fill, in PHDR

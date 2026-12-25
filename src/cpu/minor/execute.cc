@@ -99,6 +99,9 @@ Execute::Execute(const std::string &name_, MinorCPU &cpu_,
       commitPriority(0),
       issueStats(&cpu_)
 {
+    fatal_if(rocketPredictor && rocketMemory && cpu.numThreads == 1 &&
+             params.executeBranchDelay != 1,
+             "Rocket MEM redirect requires executeBranchDelay == 1");
     if (commitLimit < 1) {
         fatal("%s: executeCommitLimit must be >= 1 (%d)\n", name_,
             commitLimit);
@@ -237,6 +240,19 @@ Execute::rocketCsrRead(const MinorDynInstPtr &inst) const
     return (word & 0x000fa07f) == 0x2073;
 }
 
+bool
+Execute::rocketCsrSlot(const MinorDynInstPtr &inst) const
+{
+    if (!rocketPredictor)
+        return rocketCsrRead(inst);
+    if (!rocketMemory || !inst->isNoCostInst())
+        return false;
+    // SYSTEM funct3 001/010/011 and their immediate forms. CSR writes
+    // flush at WB; unlike read-only CSRRS/CSRRC they still redirect.
+    const uint32_t word = inst->staticInst->getEMI();
+    return (word & 0x7f) == 0x73 && (word & 0x3000);
+}
+
 static uint32_t
 counterDest(const StaticInstPtr &inst)
 {
@@ -308,11 +324,10 @@ responseLatency(const StaticInstPtr &op, RegVal a, RegVal b)
     return Cycles(66 - (skip ? skip - 1 : 0) + (negA || negB) + negate);
 }
 
-// RISC-V resolves a branch to the same NPC for both outcomes if its
-// displacement equals its length. Only that case needs the comparison
-// here: the ISA execution result otherwise already distinguishes them.
+// MEM compares the forwarded operands before architectural retirement.
+// At WB this is also needed for equal-target conditional branches.
 static bool
-sequentialTaken(const StaticInstPtr &inst, ThreadContext &thread)
+conditionalTaken(const StaticInstPtr &inst, ThreadContext &thread)
 {
     const uint32_t word = inst->getEMI();
     auto operand = [&](int i) -> RegVal {
@@ -333,6 +348,52 @@ sequentialTaken(const StaticInstPtr &inst, ThreadContext &thread)
       case 7: return a >= b;
       default: panic("Invalid Rocket branch condition");
     }
+}
+
+BranchData
+Execute::memRedirect()
+{
+    // After advance(), the oldest scalar result is at the MEM/WB
+    // boundary. Older writes are visible, but this instruction has not
+    // executed its architectural effects. Only steer the fetch port.
+    if (!rocketPredictor || !rocketMemory || cpu.numThreads != 1 ||
+        out.inputWire->isStreamChange())
+        return BranchData::bubble();
+    auto &info = executeInfo[0];
+    if (info.drainState != NotDraining || info.inFlightInsts->empty())
+        return BranchData::bubble();
+    auto inst = info.inFlightInsts->front().inst;
+    if (!inst->triedToPredict || inst->isFault() || !instIsRightStream(inst) ||
+        inst->fuIndex == noCostFUIndex || inst->inLSQ ||
+        funcUnits[inst->fuIndex]->front().inst != inst ||
+        inst->extraCommitDelay || inst->extraCommitDelayExpr)
+        return BranchData::bubble();
+
+    const auto &op = inst->staticInst;
+    if (!op->isControl() || op->isMicroop() || op->isSerializeAfter())
+        return BranchData::bubble();
+    auto *thread = cpu.getContext(0);
+    auto npc = std::unique_ptr<PCStateBase>(inst->pc->clone());
+    if (op->isCondCtrl() && !conditionalTaken(op, *thread))
+        op->advancePC(*npc);
+    else if (op->isDirectCtrl())
+        npc = op->branchTarget(*inst->pc);
+    else if (op->isIndirectCtrl() && op->numSrcRegs() &&
+             op->srcRegIdx(0).is(IntRegClass))
+        npc = op->branchTarget(thread);
+    else
+        return BranchData::bubble();
+
+    const Addr predicted = inst->predictedTaken ?
+        inst->predictedTarget->instAddr() : inst->pc->instAddr() + op->size();
+    if (predicted == npc->instAddr())
+        return BranchData::bubble();
+    DPRINTF(Branch, "Rocket MEM sn=%llu pc=%#x predicted=%#x npc=%#x\n",
+            inst->id.fetchSeqNum, inst->pc->instAddr(), predicted,
+            npc->instAddr());
+    reservedRedirect = BranchData(BranchData::UnpredictedBranch, 0,
+        info.streamSeqNum + 1, inst->id.predictionSeqNum, *npc, inst);
+    return reservedRedirect;
 }
 
 void
@@ -418,7 +479,7 @@ Execute::tryToBranch(MinorDynInstPtr inst, Fault fault, BranchData &branch)
             inst->staticInst->branchTarget(*inst->pc)->instAddr() ==
                 target->instAddr()) {
             rocketPredictor->recordDirection(inst->id.threadId,
-                inst->id.fetchSeqNum, sequentialTaken(inst->staticInst, *thread));
+                inst->id.fetchSeqNum, conditionalTaken(inst->staticInst, *thread));
         }
     } else {
         /* No branch at all */
@@ -437,8 +498,19 @@ Execute::updateBranchData(
 {
     if (reason != BranchData::NoBranch) {
         /* Bump up the stream sequence number on a real branch*/
-        if (BranchData::isStreamChange(reason))
-            executeInfo[tid].streamSeqNum++;
+        if (BranchData::isStreamChange(reason)) {
+            auto &stream = executeInfo[tid].streamSeqNum;
+            ++stream;
+            if (!reservedRedirect.isBubble() && reservedRedirect.threadId == tid) {
+                // Only the matching WB may adopt the tag issued at MEM.
+                // An interrupt or a drain can win before that WB commits.
+                assert(reservedRedirect.newStreamSeqNum == stream);
+                if (!BranchData::isBranch(reason) || reservedRedirect.inst != inst ||
+                    !reservedRedirect.target->fullEquals(target))
+                    ++stream;
+                reservedRedirect = BranchData::bubble();
+            }
+        }
 
         /* Branches (even mis-predictions) don't change the predictionSeqNum,
          *  just the streamSeqNum */
@@ -831,9 +903,9 @@ Execute::issue(ThreadID thread_id)
                      *  this instruction to get to the end of its FU */
                     cpu.activityRecorder->activity();
 
-                    // CSR.R uses the scalar WB slot three cycles after ID.
+                    // CSR accesses use the scalar WB slot three cycles after ID.
                     // Keep the FU-less path; only its result is interlocked.
-                    const bool counter = rocketCsrRead(inst);
+                    const bool counter = rocketCsrSlot(inst);
                     if (counter) {
                         inst->minimumCommitCycle = cpu.curCycle() + Cycles(3);
                         thread.pendingCounters |= counterDest(inst->staticInst);
@@ -1047,6 +1119,8 @@ Execute::issue(ThreadID thread_id)
                 num_mem_insts_issued++;
 
             if (!discarded && !inst->isBubble()) {
+                if (rocketPredictor && rocketMemory && issueLimit == 1)
+                    scalarIssue = inst;
                 num_insts_issued++;
 
                 if (num_insts_issued == issueLimit)
@@ -1452,6 +1526,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
 
         bool committed_inst = false;
         bool discard_inst = false;
+        uint32_t lateDest = 0;
         bool completed_mem_ref = false;
         bool issued_mem_ref = false;
         bool early_memory_issue = false;
@@ -1531,6 +1606,17 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     MinorDynInst::bubble(), *inst->pc, branch);
                 discard_inst = true;
             } else {
+                // An uncached load returns through the late write port.
+                // Its immediate bypass consumer issued without WB data.
+                if (rocketPredictor && rocketMemory &&
+                    mem_response->issuedToMemory && mem_response->isLoad &&
+                    mem_response->request->isUncacheable() &&
+                    mem_response->arrival + Cycles(2) < cpu.curCycle() &&
+                    inst->staticInst->numDestRegs() == 1) {
+                    const auto &rd = inst->staticInst->destRegIdx(0);
+                    if (rd.is(IntRegClass) && rd.index() && rd.index() < 32)
+                        lateDest = 1U << rd.index();
+                }
                 handleMemResponse(inst, mem_response, branch, fault);
                 committed_inst = true;
             }
@@ -1759,6 +1845,21 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
              *  clear its dependencies */
             ex_info.inFlightInsts->pop();
 
+            // RocketCore.replay_ex_load_use. Retire the load exactly once;
+            // restart the consumer, not the side-effecting device read.
+            if (lateDest && fault == NoFault && branch.isBubble() &&
+                !ex_info.inFlightInsts->empty() && inst->isLastOpInInst() &&
+                ex_info.drainState == NotDraining) {
+                const auto &consumer = ex_info.inFlightInsts->front().inst;
+                if (consumer->isInst() && instIsRightStream(consumer) &&
+                    counterHazard(consumer->staticInst, lateDest)) {
+                    DPRINTF(Branch, "Rocket load-use replay pc=%#x\n",
+                            consumer->pc->instAddr());
+                    updateBranchData(thread_id, BranchData::UnpredictedBranch,
+                        MinorDynInst::bubble(), *consumer->pc, branch);
+                }
+            }
+
             /* Complete barriers in the LSQ/move to store buffer */
             if (inst->isInst() && inst->staticInst->isFullMemBarrier()) {
                 DPRINTF(MinorMem, "Completing memory barrier"
@@ -1800,7 +1901,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                 ex_info.integerWB |= op->numDestRegs(IntRegClass) ||
                     (op->opClass() == IntAluOp && op->isUncondCtrl());
             }
-            if (rocketCsrRead(inst))
+            if (rocketCsrSlot(inst))
                 ex_info.pendingCounters &= ~counterDest(inst->staticInst);
             // GemminiISA.COUNTER_OP with xd (not a posted command).
             // At WB the RoCC command fires; ll_wen releases the integer
@@ -1820,7 +1921,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
         /* Handle per-cycle instruction counting */
         if (committed_inst) {
             bool is_no_cost_inst = inst->isNoCostInst() &&
-                !rocketCsrRead(inst);
+                !rocketCsrSlot(inst);
 
             /* Don't show no cost instructions as having taken a commit
              *  slot */
@@ -1887,6 +1988,34 @@ Execute::evaluate()
 
     /* Do all the cycle-wise activities for dcachePort here to potentially
      *  free up input spaces in the LSQ's requests queue */
+    if (rocketPredictor && rocketMemory && cpu.numThreads == 1) {
+        auto &info = executeInfo[0];
+        // DCache.s2_valid_uncached_pending: this geometry has one slot.
+        // Remember contention at the FU output, before an older stalled
+        // WB can delay translation until after the slot becomes free.
+        if (!info.inFUMemInsts->empty() && !lsq.transfers.empty()) {
+            const auto &next = info.inFUMemInsts->front().inst;
+            const auto *older = lsq.transfers.front();
+            if (older->issuedToMemory && !older->isComplete() &&
+                older->request->isUncacheable() && instIsRightStream(next) &&
+                funcUnits[next->fuIndex]->front().inst == next)
+                info.busyUncachedSlot = next->id.execSeqNum;
+        }
+        if (!lsq.requests.empty()) {
+            auto *req = lsq.requests.front();
+            if (info.busyUncachedSlot == req->inst->id.execSeqNum &&
+                req->state == LSQ::LSQRequest::Translated &&
+                req->request->isUncacheable() && !req->issuedToMemory &&
+                req->inst->translationFault == NoFault) {
+                DPRINTF(Branch, "Rocket uncached nack pc=%#x\n",
+                        req->inst->pc->instAddr());
+                req->nacked = true;
+                req->lookupDone = req->arrival + Cycles(2);
+                req->setState(LSQ::LSQRequest::Complete);
+                info.busyUncachedSlot = 0;
+            }
+        }
+    }
     lsq.step();
 
     /* Check interrupts first.  Will halt commit if interrupt found */
@@ -2378,6 +2507,14 @@ Execute::instIsRightStream(MinorDynInstPtr inst)
 bool
 Execute::instIsHeadInst(MinorDynInstPtr inst)
 {
+    // A synchronous translation can try to send before the next LSQ
+    // step. Hold the rejected MMIO access until it becomes a WB nack.
+    if (rocketPredictor && rocketMemory && cpu.numThreads == 1 &&
+        executeInfo[0].busyUncachedSlot == inst->id.execSeqNum &&
+        !lsq.requests.empty() && lsq.requests.front()->inst == inst &&
+        lsq.requests.front()->request->isUncacheable())
+        return false;
+
     bool ret = false;
 
     if (!executeInfo[inst->id.threadId].inFlightInsts->empty())

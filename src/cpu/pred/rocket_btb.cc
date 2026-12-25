@@ -31,19 +31,25 @@ RocketBTB::findPage(Addr pc) const
     return Pages;
 }
 
-unsigned
-RocketBTB::findWay(Addr last)
+RocketBTB::Matches
+RocketBTB::match(Addr packet) const
 {
-    // BTB.scala: detect duplicate low tags before qualifying the page.
-    const Addr tag = last & PageMask & ~Addr(3);
-    std::bitset<Ways> matches;
-    unsigned way = Ways;
+    // Low-tag CAM precedes page qualification even for a killed S1.
+    const Addr tag = packet & PageMask & ~Addr(3);
+    Matches result;
     for (unsigned i = 0; i < Ways; ++i) {
         if (active[i] && entries[i].tag == tag) {
-            matches.set(i);
-            way = i;
+            result.mask.set(i);
+            result.way = i;
         }
     }
+    return result;
+}
+
+unsigned
+RocketBTB::findWay(Addr last, bool checkSlot)
+{
+    auto [matches, way] = match(last);
     if (matches.count() > 1) {
         DPRINTF(BTB, "Rocket invalidate mask=%#x\n", matches.to_ulong());
         active &= ~matches;
@@ -51,12 +57,40 @@ RocketBTB::findWay(Addr last)
     }
     if (way == Ways || entries[way].page != findPage(last))
         return Ways;
-    if (entries[way].slot != ((last >> 1) & 1)) {
+    if (checkSlot && entries[way].slot != ((last >> 1) & 1)) {
         if (last & 2)
             memInvalidate();
         return Ways;
     }
     return way;
+}
+
+unsigned
+RocketBTB::nextPacketWay(Addr packet)
+{
+    return findWay(packet, false);
+}
+
+bool
+RocketBTB::packetHit(Addr packet) const
+{
+    // Inspect the packet response without performing a second slot
+    // lookup (or invalidating a valid branch in the other halfword).
+    const auto [matches, way] = match(packet);
+    return matches.count() == 1 && entries[way].page == findPage(packet);
+}
+
+Addr
+RocketBTB::unknownTarget(Addr s1, unsigned way, bool taken)
+{
+    // The killed packet never enters S2, but its registered taken
+    // response supplies predicted_npc and can still touch replacement.
+    scans.back().unknown = true;
+    if (way == Ways || !taken)
+        return s1 + 4;
+    replace(way);
+    const auto &entry = entries[way];
+    return pages[entry.targetPage] | entry.offset;
 }
 
 // Replacement.scala PseudoLRU. The low subtree is a power of two;
@@ -68,8 +102,8 @@ RocketBTB::replace(unsigned touch)
     for (unsigned size = Ways; size > 1; ) {
         const unsigned half = 1U << (ceilLog2(size) - 1);
         const unsigned bit = 1U << (offset + size - 2);
-        const bool high = touch == Ways ? (plru & bit) : (touch & half);
-        if (touch != Ways)
+        const bool high = touch == ~0U ? (plru & bit) : (touch & half);
+        if (touch != ~0U)
             plru = high ? plru & ~bit : plru | bit;
         if (high) {
             way += half;
@@ -91,6 +125,9 @@ RocketBTB::valid(ThreadID tid, Addr pc)
 const StaticInstPtr
 RocketBTB::getInst(ThreadID tid, Addr pc)
 {
+    // A metadata probe is not the hardware read that clears duplicates.
+    if (!packetHit(pc))
+        return nullptr;
     const auto way = findWay(pc);
     return way == Ways ? nullptr : entries[way].inst;
 }
@@ -103,17 +140,62 @@ RocketBTB::lookup(ThreadID tid, Addr pc, BranchType type)
 }
 
 const BTBLookupResult
-RocketBTB::predict(Addr last, BranchType type, bool taken, unsigned &way)
+RocketBTB::predict(Addr last, BranchType type, bool taken, unsigned &way,
+                   bool compressed, bool s1)
 {
     stats.lookups[type]++;
     const bool overlap = (last & ~Addr(3)) == redirect;
     redirect = MaxAddr;
-    way = overlap ? readWay : findWay(last);
+    way = readWay;
+    if (!overlap) {
+        // BTB.scala:288-300. The current response is combinational;
+        // clearing all duplicate tags only affects the next lookup.
+        // OHToUInt can yield 28..31, so never index entries by it.
+        const auto [matches, hit] = match(last);
+        way = hit;
+        if (matches.count() > 1) {
+            unsigned index = 0, page = 0, targetPage = 0, slot = 0;
+            Addr offset = 0;
+            for (unsigned i = 0; i < Ways; ++i) {
+                if (!matches[i])
+                    continue;
+                const auto &entry = entries[i];
+                index |= i;
+                page |= entry.page + 1;
+                targetPage |= entry.targetPage;
+                offset |= entry.offset;
+                slot |= entry.slot;
+            }
+            DPRINTF(BTB, "Rocket invalidate mask=%#x\n", matches.to_ulong());
+            active &= ~matches;
+            if (page <= Pages && page == findPage(last) + 1 &&
+                slot == ((last >> 1) & 1) && targetPage < Pages) {
+                if (taken)
+                    replace(index);
+                set(readTarget, *entries[way].target);
+                readTarget->set(pages[targetPage] | offset);
+                way = index;
+                return BTBLookupResult(readTarget.get(), latency);
+            }
+            way = Ways;
+        } else if (way < Ways && entries[way].page != findPage(last)) {
+            way = Ways;
+        }
+    }
+    // A redirect to a compressed upper instruction masks the low
+    // slot. It is not a BTB hit in the middle of a 32-bit instruction.
+    if (!overlap && way < Ways && entries[way].slot != ((last >> 1) & 1)) {
+        if (!compressed && (last & 2))
+            memInvalidate();
+        way = Ways;
+    }
     if (way == Ways) {
         stats.misses[type]++;
         return {};
     }
-    if (taken)
+    if (taken && s1)
+        s1Touch = way;
+    else if (taken)
         replace(way);
     if (overlap)
         return BTBLookupResult(readTarget.get(), latency);
@@ -125,15 +207,29 @@ RocketBTB::predict(Addr last, BranchType type, bool taken, unsigned &way)
 }
 
 void
+RocketBTB::endPacketCycle()
+{
+    // Read in S1, register at this edge, touch at the following edge.
+    // The S2/decoded path already operates at that later stage.
+    if (registeredTouch != ~0U) {
+        replace(registeredTouch);
+        DPRINTF(BTB, "Rocket registered way=%u plru=%#x\n",
+                registeredTouch, plru);
+    }
+    registeredTouch = s1Touch;
+    s1Touch = ~0U;
+}
+
+void
 RocketBTB::latchRead(Addr dest)
 {
     redirect = dest & ~Addr(3);
     readWay = Ways;
     const unsigned page = findPage(dest);
+    const auto matches = match(dest).mask;
     for (unsigned i = 0; i < Ways; ++i) {
         const auto &entry = entries[i];
-        if (active[i] && entry.page == page &&
-            entry.tag == (redirect & PageMask)) {
+        if (matches[i] && entry.page == page) {
             readWay = i;
             set(readTarget, *entry.target);
             readTarget->set(pages[entry.targetPage] | entry.offset);
@@ -173,6 +269,25 @@ RocketBTB::restore(Scan &scan)
         entries[scan.victim] = std::move(scan.displaced);
         DPRINTF(BTB, "Rocket cancel sn=%llu way=%u plru=%#x\n",
                 scan.sn, scan.victim, plru);
+    }
+}
+
+void
+RocketBTB::killedRead(uint64_t sn, Addr packet, bool direction)
+{
+    // Frontend drops this S1 packet before S2. BTB.scala still
+    // registers the response. Do not create a speculative branch,
+    // change the RAS, or advance history for it.
+    const auto [matches, way] = match(packet);
+    if (matches.count() != 1 || entries[way].page != findPage(packet) ||
+        (!direction && entries[way].inst &&
+         entries[way].inst->isCondCtrl()))
+        return;
+    for (auto it = scans.rbegin(); it != scans.rend(); ++it) {
+        if (it->sn == sn) {
+            it->killedWay = way;
+            break;
+        }
     }
 }
 
@@ -224,6 +339,13 @@ RocketBTB::resolve(uint64_t sn, const PCStateBase &target, bool taken)
         }
         break;
     }
+    // Restore younger snapshots first. The single update port has
+    // priority over the registered taken response (BTB.scala:259-261).
+    if (!portBusy && branch->killedWay != Ways) {
+        replace(branch->killedWay);
+        DPRINTF(BTB, "Rocket killed S1 sn=%llu way=%u plru=%#x\n",
+                sn, branch->killedWay, plru);
+    }
 }
 
 bool
@@ -250,8 +372,10 @@ RocketBTB::update(ThreadID tid, Addr pc, const PCStateBase &target,
 
 void
 RocketBTB::install(Addr last, const PCStateBase &target, BranchType type,
-                   StaticInstPtr inst, unsigned way, bool scan)
+                   StaticInstPtr inst, unsigned way, bool scan, uint64_t clearSn)
 {
+    // The update port wins over a coincident registered response.
+    registeredTouch = ~0U;
     stats.updates[type]++;
     const Addr dest = target.instAddr();
     latchRead(dest);
@@ -274,7 +398,7 @@ RocketBTB::install(Addr last, const PCStateBase &target, BranchType type,
         }
     }
     nextPage = (nextPage + allocated) % Pages;
-    if (way == Ways)
+    if (way >= Ways)
         way = replace();
     replace(way);
     auto &entry = entries[way];
@@ -291,9 +415,15 @@ RocketBTB::install(Addr last, const PCStateBase &target, BranchType type,
     entry.offset = dest & PageMask;
     entry.inst = inst;
     set(entry.target, target);
-    active.set(way);
-    DPRINTF(BTB, "Rocket install last=%#x target=%#x way=%u plru=%#x\n",
-            last, dest, way, plru);
+    active.set(way, !clearSn);
+    if (clearSn) {
+        DPRINTF(BTB, "Rocket clear sn=%llu last=%#x target=%#x way=%u "
+                "plru=%#x mask=%#x\n", clearSn, last, dest, way, plru,
+                active.to_ulong());
+    } else {
+        DPRINTF(BTB, "Rocket install last=%#x target=%#x way=%u plru=%#x "
+                "mask=%#x\n", last, dest, way, plru, active.to_ulong());
+    }
 }
 
 } // namespace gem5::branch_prediction

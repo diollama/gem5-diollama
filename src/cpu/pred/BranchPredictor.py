@@ -268,7 +268,9 @@ class BranchPredictor(SimObject):
     type = "BranchPredictor"
     cxx_class = "gem5::branch_prediction::BPredUnit"
     cxx_header = "cpu/pred/bpred_unit.hh"
-    rocketPackets = Param.Bool(False, "Use the final halfword's fetch packet")
+    rocketPackets = Param.Bool(
+        False, "Use RV64 Rocket packets; assume CSR 0x7c1 bit 3 set at reset"
+    )
 
     numThreads = Param.Unsigned(Parent.numThreads, "Number of threads")
     instShiftAmt = Param.Unsigned(

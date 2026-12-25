@@ -58,8 +58,12 @@
 namespace gem5
 {
 
+class BaseCache;
+
 namespace minor
 {
+
+class Fetch2;
 
 /** A stage responsible for fetching "lines" from memory and passing
  *  them to Fetch2 */
@@ -124,6 +128,8 @@ class Fetch1 : public Named
         };
 
         FetchRequestState state;
+        Cycles sent{0};
+        bool speculative = false;
 
         /** Identity of the line that this request will generate */
         InstId id;
@@ -205,6 +211,7 @@ class Fetch1 : public Named
 
     /** Interface to reserve space in the next stage */
     std::vector<InputBuffer<ForwardLineData>> &nextStageReserve;
+    Fetch2 &fetch2;
 
     /** IcachePort to pass to the CPU.  Fetch1 is the only module that uses
      *  it. */
@@ -225,6 +232,13 @@ class Fetch1 : public Named
     unsigned int fetchLimit;
     const bool redirectUnderMiss;
     const bool rocketFetch;
+    const bool replayMiss;
+    struct RocketPackets;
+    std::unique_ptr<RocketPackets> packets;
+    unsigned nonSpecPackets = 2;
+    bool stageMiss(FetchRequestPtr request);
+    void advancePackets(bool olderInID);
+    InstSeqNum restartedLine = 0;
     // Still owned by the port; no transfer or Fetch2 reservation.
     FetchRequestPtr discardedRefill = nullptr;
 
@@ -387,20 +401,21 @@ class Fetch1 : public Named
     virtual void recvReqRetry();
 
   public:
+    ~Fetch1() override;
     Fetch1(const std::string &name_,
         MinorCPU &cpu_,
         const BaseMinorCPUParams &params,
         Latch<BranchData>::Output inp_,
         Latch<ForwardLineData>::Input out_,
         Latch<BranchData>::Output prediction_,
-        std::vector<InputBuffer<ForwardLineData>> &next_stage_input_buffer);
+        Fetch2 &fetch2);
 
   public:
     /** Returns the IcachePort owned by this Fetch1 */
     MinorCPU::MinorCPUPort &getIcachePort() { return icachePort; }
 
     /** Pass on input/buffer data to the output if you can */
-    void evaluate();
+    void evaluate(const BranchData &mem, bool olderInID);
 
     /** Initiate fetch1 fetching */
     void wakeupFetch(ThreadID tid);
@@ -410,6 +425,7 @@ class Fetch1 : public Named
     /** Is this stage drained?  For Fetch1, draining is initiated by
      *  Execute signalling a branch with the reason HaltFetch */
     bool isDrained();
+    bool missingSuccessor(const MinorDynInstPtr &inst);
 };
 
 } // namespace minor

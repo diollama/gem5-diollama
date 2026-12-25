@@ -39,6 +39,7 @@
 
 #include <cstring>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 
 #include "arch/generic/decoder.hh"
@@ -50,6 +51,10 @@
 #include "debug/Drain.hh"
 #include "debug/Fetch.hh"
 #include "debug/MinorTrace.hh"
+#include "mem/cache/base.hh"
+#include "mem/cache/tags/base.hh"
+#include "params/BaseCache.hh"
+#include "sim/probe/probe.hh"
 
 namespace gem5
 {
@@ -57,25 +62,76 @@ namespace gem5
 namespace minor
 {
 
+struct Fetch1::RocketPackets
+{
+    using Listener = ProbeListenerArg<RocketPackets, CacheAccessProbeArg>;
+    BaseCache &cache;
+    BaseTags &tags;
+    ProbeListenerPtr<Listener> listener;
+
+    // The normal hit path uses the timing response and F1->F2 latch.
+    // A miss still has packet stages, independent of the line transaction.
+    struct Miss
+    {
+        Addr pc;
+        unsigned nonSpec;
+    };
+    std::unique_ptr<FetchRequest> s1;
+    std::optional<Miss> s2;
+    std::optional<Addr> replay;
+    std::optional<Cycles> wb;
+    std::optional<Addr> restarted;
+    std::unique_ptr<FetchRequest> owner;
+    std::optional<Tick> ready;
+    bool killed = false;
+
+    explicit RocketPackets(BaseCache &icache)
+        : cache(icache),
+          tags(*dynamic_cast<const BaseCacheParams &>(icache.params()).tags),
+          listener(cache.getProbeManager()->connect<Listener>(
+              this, "Fill", &RocketPackets::onFill))
+    {}
+
+    void
+    onFill(const CacheAccessProbeArg &arg)
+    {
+        const auto *pkt = arg.pkt;
+        auto *block = tags.findBlock({pkt->getAddr(), pkt->isSecure()});
+        if (!block)
+            return;
+        if (owner && owner->request->isSecure() == pkt->isSecure() &&
+            owner->request->getPaddr() / cache.getBlockSize() ==
+                pkt->getAddr() / cache.getBlockSize())
+            ready = block->getWhenReady();
+        DPRINTFS(Fetch, (&cache), "Rocket Fill line=%#x payload=%llu ready=%llu\n",
+                pkt->getAddr(), pkt->payloadDelay, block->getWhenReady());
+    }
+};
+
+Fetch1::~Fetch1() = default;
+
 Fetch1::Fetch1(const std::string &name_,
     MinorCPU &cpu_,
     const BaseMinorCPUParams &params,
     Latch<BranchData>::Output inp_,
     Latch<ForwardLineData>::Input out_,
     Latch<BranchData>::Output prediction_,
-    std::vector<InputBuffer<ForwardLineData>> &next_stage_input_buffer) :
+    Fetch2 &fetch2_) :
     Named(name_),
     cpu(cpu_),
     inp(inp_),
     out(out_),
     prediction(prediction_),
-    nextStageReserve(next_stage_input_buffer),
+    nextStageReserve(fetch2_.inputBuffer),
+    fetch2(fetch2_),
     icachePort(name_ + ".icache_port", *this, cpu_),
     lineSnap(params.fetch1LineSnapWidth),
     maxLineWidth(params.fetch1LineWidth),
     fetchLimit(params.fetch1FetchLimit),
     redirectUnderMiss(params.fetch1RedirectUnderMiss),
     rocketFetch(params.executeRocketMemory),
+    replayMiss(rocketFetch && params.branchPred->usesRocketPackets() &&
+               params.numThreads == 1 && maxLineWidth == 4 && lineSnap == 4),
     fetchInfo(params.numThreads),
     threadPriority(0),
     requests(name_ + ".requests", "lines", params.fetch1FetchLimit),
@@ -156,6 +212,19 @@ Fetch1::getScheduledThread()
 void
 Fetch1::fetchLine(ThreadID tid)
 {
+    if (replayMiss && !packets) {
+        auto &peer = icachePort.getPeer();
+        auto name = peer.name();
+        name.resize(name.rfind('.'));
+        auto *cache = dynamic_cast<BaseCache *>(SimObject::find(name.c_str()));
+        fatal_if(!cache || &cache->getPort("cpu_side") != &peer,
+                 "Rocket fetch requires a directly attached I$");
+        const auto &p = dynamic_cast<const BaseCacheParams &>(cache->params());
+        fatal_if(p.tag_latency != 1 || p.data_latency != 1 ||
+                 p.sequential_access || cache->clockPeriod() != cpu.clockPeriod(),
+                 "Rocket packet fetch requires a one-cycle I-cache hit");
+        packets = std::make_unique<RocketPackets>(*cache);
+    }
     /* Reference the currently used thread state. */
     Fetch1ThreadInfo &thread = fetchInfo[tid];
 
@@ -173,6 +242,11 @@ Fetch1::fetchLine(ThreadID tid)
 
     FetchRequestPtr request = new FetchRequest(*this, request_id,
             thread.fetchAddr);
+    if (replayMiss) {
+        request->speculative = nonSpecPackets == 0;
+        if (nonSpecPackets)
+            --nonSpecPackets;
+    }
 
     DPRINTF(Fetch, "Inserting fetch into the fetch queue "
         "%s addr: 0x%x pc: %s line_offset: %d request_size: %d\n",
@@ -281,6 +355,115 @@ Fetch1::FetchRequest::~FetchRequest()
         delete packet;
 }
 
+bool
+Fetch1::stageMiss(FetchRequestPtr request)
+{
+    auto &p = *packets;
+    const auto &req = request->request;
+    const Addr address = req->getPaddr();
+    const bool filling = p.owner &&
+        p.owner->request->isSecure() == req->isSecure() &&
+        p.owner->request->getPaddr() / cpu.cacheLineSize() ==
+            address / cpu.cacheLineSize();
+    if (!p.s2 && filling && p.owner->isComplete() && !p.ready &&
+        !p.killed && p.owner->pc == request->pc) {
+        // No allocated tag on an uncached or error response. Use the
+        // existing request's reservation and do not repeat a device read.
+        request->packet = p.owner->packet;
+        p.owner->packet = nullptr;
+        p.owner.reset();
+        request->state = FetchRequest::Complete;
+        moveFromRequestsToTransfers(request);
+        return true;
+    }
+    if (!p.s2 && !filling && p.cache.inCache(address, req->isSecure())) {
+        if (p.restarted == request->pc) {
+            restartedLine = request->id.lineSeqNum;
+            p.restarted.reset();
+        }
+        return false;
+    }
+
+    // The younger S1 behind a replay is killed without sending a second
+    // physical transaction. Both packets keep their own FQ reservations.
+    assert(!p.s1 && requests.front() == request);
+    requests.pop();
+    transfers.freeReservation();
+    p.s1.reset(request);
+    cpu.wakeupOnEvent(Pipeline::Fetch1StageId);
+    return true;
+}
+
+void
+Fetch1::advancePackets(bool olderInID)
+{
+    auto &p = *packets;
+    auto &thread = fetchInfo[0];
+    auto &fq = nextStageReserve[0];
+
+    // ICache.scala: tag write owns the port on the final refill beat.
+    // The original response is a wakeup, never an instruction packet.
+    if (p.owner && p.owner->isComplete() &&
+        (p.ready ? curTick() > *p.ready : p.killed)) {
+        p.owner.reset();
+        p.ready.reset();
+        p.killed = false;
+    }
+
+    if (p.s2) {
+        if (p.s1) {
+            fq.freeReservation();
+            p.s1.reset();
+        }
+        const auto miss = *p.s2;
+        p.s2.reset();
+        fq.freeReservation();
+        if (miss.nonSpec) {
+            thread.fetchAddr = miss.pc;
+            nonSpecPackets = miss.nonSpec;
+            p.restarted = miss.pc;
+            DPRINTF(Fetch, "Rocket S2 retry pc=%#x\n", miss.pc);
+        } else {
+            p.replay = miss.pc;
+            DPRINTF(Fetch, "Rocket speculative miss pc=%#x\n", miss.pc);
+        }
+    } else if (p.s1) {
+        const unsigned depth = p.s1->speculative ? 0 : nonSpecPackets + 1;
+        p.s2 = RocketPackets::Miss{p.s1->pc, depth};
+        // Frontend.scala:174-175: assume chicken CSR 0x7c1 remains at
+        // reset (0x208, bit 3 disables speculative I-cache refills).
+        if (depth && !p.owner && icacheState != IcacheNeedsRetry) {
+            p.owner = std::move(p.s1);
+            p.owner->makePacket();
+            tryToSend(p.owner.get());
+        } else {
+            p.s1.reset();
+        }
+    }
+
+    if (p.replay) {
+        // A replay is an ID token, not an I$ access. Once admitted it
+        // traverses EX, MEM and WB. Older redirects cancel the token.
+        if (!p.wb && !olderInID)
+            p.wb = cpu.curCycle() + Cycles(3);
+        if (p.wb && cpu.curCycle() >= *p.wb) {
+            thread.fetchAddr = *p.replay;
+            if (const auto *pc = fetch2.partialReplayPC(0, *p.replay)) {
+                set(thread.pc, *pc);
+                thread.fetchAddr = pc->instAddr();
+            }
+            nonSpecPackets = 2;
+            DPRINTF(Fetch, "Rocket WB replay pc=%#x\n", thread.fetchAddr);
+            p.replay.reset();
+            p.wb.reset();
+        }
+    }
+    thread.blocked = !fq.canReserve() || p.replay ||
+                     icacheState == IcacheNeedsRetry;
+    if (p.owner || p.s2 || p.replay)
+        cpu.wakeupOnEvent(Pipeline::Fetch1StageId);
+}
+
 void
 Fetch1::tryToSendToTransfers(FetchRequestPtr request)
 {
@@ -307,6 +490,8 @@ Fetch1::tryToSendToTransfers(FetchRequestPtr request)
          *  for this queue->queue transfer */
         cpu.wakeupOnEvent(Pipeline::Fetch1StageId);
     } else if (request->state == FetchRequest::Translated) {
+        if (packets && stageMiss(request))
+            return;
         if (!request->packet)
             request->makePacket();
 
@@ -340,6 +525,7 @@ Fetch1::tryToSend(FetchRequestPtr request)
          *  later by overwriting it */
         request->packet = NULL;
         request->state = FetchRequest::RequestIssuing;
+        request->sent = cpu.curCycle();
         numFetchesInMemorySystem++;
 
         ret = true;
@@ -461,6 +647,18 @@ Fetch1::recvReqRetry()
 {
     DPRINTF(Fetch, "recvRetry\n");
     assert(icacheState == IcacheNeedsRetry);
+    if (packets && packets->owner &&
+        packets->owner->state == FetchRequest::Translated) {
+        icacheState = IcacheRunning;
+        if (packets->killed) {
+            packets->owner.reset();
+            packets->killed = false;
+        } else {
+            tryToSend(packets->owner.get());
+        }
+        cpu.wakeupOnEvent(Pipeline::Fetch1StageId);
+        return;
+    }
     assert(!requests.empty());
 
     FetchRequestPtr retryRequest = requests.front();
@@ -498,6 +696,20 @@ Fetch1::changeStream(const BranchData &branch)
 
     updateExpectedSeqNums(branch);
 
+    if (packets) {
+        auto &p = *packets;
+        if (p.s1)
+            nextStageReserve[0].freeReservation();
+        if (p.s2)
+            nextStageReserve[0].freeReservation();
+        p.s1.reset();
+        p.s2.reset();
+        p.replay.reset();
+        p.wb.reset();
+        p.restarted.reset();
+        p.killed = bool(p.owner);
+    }
+
     if (redirectUnderMiss && !discardedRefill && !transfers.empty()) {
         auto head = transfers.front();
         if (head->state == FetchRequest::RequestIssuing &&
@@ -534,6 +746,7 @@ Fetch1::changeStream(const BranchData &branch)
     }
     set(thread.pc, branch.target);
     thread.fetchAddr = thread.pc->instAddr();
+    nonSpecPackets = 0;
 }
 
 void
@@ -554,6 +767,32 @@ Fetch1::updateExpectedSeqNums(const BranchData &branch)
     thread.predictionSeqNum = branch.newPredictionSeqNum;
 }
 
+bool
+Fetch1::missingSuccessor(const MinorDynInstPtr &inst)
+{
+    // A speculative miss can deliver a replay PC. After a refill,
+    // the first sequential packet is still non-speculative (Frontend
+    // s0_speculative); a second miss leaves IBuf without even that PC.
+    if (restartedLine != inst->id.lineSeqNum)
+        return false;
+    if (packets && packets->owner && !packets->killed) {
+        const auto &next = packets->owner;
+        return next->id.streamSeqNum == inst->id.streamSeqNum &&
+               next->pc == inst->pc->instAddr() + inst->staticInst->size();
+    }
+    if (transfers.empty())
+        return false;
+    auto next = transfers.front();
+    // The critical word can arrive before the rest of its block.
+    // Waiting for another word in that block is not a second refill.
+    const Addr last = inst->pc->instAddr() + inst->staticInst->size() - 1;
+    return next->pc / cpu.cacheLineSize() != last / cpu.cacheLineSize() &&
+           next->state == FetchRequest::RequestIssuing &&
+           !next->isDiscardable() &&
+           next->id.streamSeqNum == inst->id.streamSeqNum &&
+           next->pc == last + 1;
+}
+
 void
 Fetch1::processResponse(Fetch1::FetchRequestPtr response,
     ForwardLineData &line)
@@ -566,6 +805,9 @@ Fetch1::processResponse(Fetch1::FetchRequestPtr response,
     line.setFault(response->fault);
     /* Make sequence numbers valid in return */
     line.id = response->id;
+    if (rocketFetch && response->fault == NoFault &&
+        cpu.curCycle() > response->sent + Cycles(1))
+        restartedLine = line.id.lineSeqNum;
     /* Set the PC in case there was a sequence change */
     set(line.pc, thread.pc);
     /* Set fetch address to virtual address */
@@ -591,9 +833,10 @@ Fetch1::processResponse(Fetch1::FetchRequestPtr response,
 }
 
 void
-Fetch1::evaluate()
+Fetch1::evaluate(const BranchData &mem, bool olderInID)
 {
-    const BranchData &execute_branch = *inp.outputWire;
+    const BranchData &execute_branch =
+        mem.isBubble() ? *inp.outputWire : mem;
     const BranchData &fetch2_branch = *prediction.outputWire;
     ForwardLineData &line_out = *out.inputWire;
 
@@ -663,18 +906,42 @@ Fetch1::evaluate()
         }
     }
 
+    if (mem.isBubble() && execute_branch.isStreamChange())
+        nonSpecPackets = 2;
+    if (packets)
+        advancePackets(olderInID);
+
     // Frontend.scala:102-125: consecutive fetch packets can overlap.
     // A redirect into the final packet leaves no further packet in
     // this line. Recycle its completed slot before selecting the next
     // lookup, without adding another whole-line request or MSHR.
     if (rocketFetch && !transfers.empty()) {
         auto head = transfers.front();
-        if (head->isComplete() && !head->isDiscardable() &&
+        if (head->isComplete() && head->isDiscardable() &&
+            maxLineWidth == 4 && (mem.isStreamChange() ||
+            (fetch2_branch.isStreamChange() && !execute_branch.isStreamChange() &&
+             fetch2_branch.threadId == head->id.threadId))) {
+            // S2 killed S1's sequential packet. The corrected request
+            // can use this slot now; an outstanding refill is not free.
+            const auto tid = head->id.threadId;
+            if (mem.isStreamChange() && mem.threadId == tid &&
+                head->fault == NoFault)
+                fetch2.killedPacket(mem, head->request->getVaddr());
+            nextStageReserve[tid].freeReservation();
+            popAndDiscard(transfers);
+            fetchInfo[tid].blocked = !nextStageReserve[tid].canReserve();
+        } else if (head->isComplete() && !head->isDiscardable() &&
             head->fault == NoFault &&
             head->pc + 4 >= head->request->getVaddr() +
                 head->request->getSize()) {
             processResponse(head, line_out);
             popAndDiscard(transfers);
+            if (const auto *target = fetch2.predictPacket(line_out)) {
+                auto &thread = fetchInfo[line_out.id.threadId];
+                set(thread.pc, *target);
+                thread.fetchAddr = target->instAddr();
+                nonSpecPackets = 0;
+            }
         }
     }
 
@@ -753,6 +1020,7 @@ Fetch1::wakeupFetch(ThreadID tid)
     Fetch1ThreadInfo &thread = fetchInfo[tid];
     set(thread.pc, thread_ctx->pcState());
     thread.fetchAddr = thread.pc->instAddr();
+    nonSpecPackets = 2;
     thread.state = FetchRunning;
     thread.wakeupGuard = true;
     DPRINTF(Fetch, "[tid:%d]: Changing stream wakeup %s\n", tid, *thread.pc);
@@ -763,7 +1031,9 @@ Fetch1::wakeupFetch(ThreadID tid)
 bool
 Fetch1::isDrained()
 {
-    bool drained = !discardedRefill && numInFlightFetches() == 0 &&
+    bool drained = (!packets || (!packets->owner && !packets->s1 &&
+                    !packets->s2 && !packets->replay)) &&
+                   !discardedRefill && numInFlightFetches() == 0 &&
                    (*out.inputWire).isBubble();
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         Fetch1ThreadInfo &thread = fetchInfo[tid];

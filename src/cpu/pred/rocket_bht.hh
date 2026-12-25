@@ -15,7 +15,10 @@ class RocketBHT : public ConditionalPredictor
 {
   public:
     explicit RocketBHT(const RocketBHTParams &p);
+    void usePacketTiming() { packetTiming = true; }
     void forwardTarget(ThreadID tid, Addr target);
+    void discardAccepted(ThreadID tid, void *&state);
+    bool packetTaken(ThreadID tid, Addr packet) const;
     Prediction lookup(ThreadID tid, Addr pc, void *&history) override;
     void updateHistories(ThreadID tid, Addr pc, bool uncond, bool taken,
                          Addr target, const StaticInstPtr &inst,
@@ -32,9 +35,13 @@ class RocketBHT : public ConditionalPredictor
         Tick overlap = 0;
         Addr target = MaxAddr;
 
-        uint8_t read(Tick now, Addr packet) const
+        uint8_t read(Addr packet, bool packetTiming) const
         {
-            return overlap == now || target == packet ? before : live;
+            // Frontend.scala:202-205,287-290: only the concurrent S1
+            // packet samples the pre-advance value. Minor can deliver
+            // that packet late, or look up a later hit a cycle early.
+            return target == packet || (!packetTiming && overlap == curTick()) ?
+                before : live;
         }
     };
 
@@ -49,6 +56,7 @@ class RocketBHT : public ConditionalPredictor
 
     std::bitset<512> table;
     const bool hashHistory;
+    bool packetTiming = false;
     std::vector<Pipeline> history;
 };
 

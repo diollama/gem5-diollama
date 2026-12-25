@@ -37,12 +37,19 @@ RocketBHT::RocketBHT(const RocketBHTParams &p)
              "RocketBHT requires 512 one-bit entries and 8 speculative bits");
 }
 
+bool
+RocketBHT::packetTaken(ThreadID tid, Addr packet) const
+{
+    const auto sampled = history[tid].read(packet, packetTiming);
+    return table[rocketIndex(packet, hashHistory ? sampled : 0)];
+}
+
 Prediction
 RocketBHT::lookup(ThreadID tid, Addr packet, void *&state)
 {
     // Fetch2 supplies a decoded S2 packet. Its S1 read overlapped the
     // preceding packet's S2 advance, before that shift became visible.
-    const auto sampled = history[tid].read(curTick(), packet);
+    const auto sampled = history[tid].read(packet, packetTiming);
     const auto index = rocketIndex(packet, hashHistory ? sampled : 0);
     const bool direction = table[index];
     state = new Snapshot{packet, sampled, true, direction, history[tid]};
@@ -57,7 +64,7 @@ RocketBHT::updateHistories(ThreadID tid, Addr pc, bool uncond, bool taken,
 {
     if (uncond) {
         const Addr packet = (pc + inst->size() - 2) & ~Addr(3);
-        state = new Snapshot{packet, history[tid].read(curTick(), packet),
+        state = new Snapshot{packet, history[tid].read(packet, packetTiming),
                              false, false, history[tid]};
         history[tid].target = MaxAddr;
         return;
@@ -66,7 +73,8 @@ RocketBHT::updateHistories(ThreadID tid, Addr pc, bool uncond, bool taken,
     const auto *snapshot = static_cast<Snapshot *>(state);
     auto &pipe = history[tid];
     pipe.before = pipe.live;
-    pipe.overlap = clockEdge(Cycles(1));
+    if (!packetTiming)
+        pipe.overlap = clockEdge(Cycles(1));
     pipe.target = MaxAddr;
     pipe.live = advance(pipe.live, snapshot->direction);
 }
@@ -77,6 +85,16 @@ RocketBHT::forwardTarget(ThreadID tid, Addr target)
     // S1 redirects on a BTB hit. The target packet has already sampled
     // history when S2 advances, even if Minor delivers its line later.
     history[tid].target = target & ~Addr(3);
+}
+
+void
+RocketBHT::discardAccepted(ThreadID tid, void *&state)
+{
+    // An enqueued scan advanced history, but WB replay suppresses
+    // training. The restarted packet does not overlap the old S2.
+    history[tid].target = MaxAddr;
+    delete static_cast<Snapshot *>(state);
+    state = nullptr;
 }
 
 void

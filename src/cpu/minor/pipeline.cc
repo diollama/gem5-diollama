@@ -58,6 +58,11 @@ Pipeline::Pipeline(MinorCPU &cpu_, const BaseMinorCPUParams &params) :
     Ticked(cpu_, &(cpu_.BaseCPU::baseStats.numCycles)),
     cpu(cpu_),
     allow_idling(params.enableIdling),
+    scalarID(params.executeRocketMemory && params.branchPred->usesRocketPackets() &&
+             params.numThreads == 1 && params.decodeInputWidth == 1 &&
+             params.executeInputWidth == 1 && params.executeIssueLimit == 1 &&
+             params.fetch2ToDecodeForwardDelay == 1 &&
+             params.decodeToExecuteForwardDelay == 1),
     f1ToF2(cpu.name() + ".f1ToF2", "lines",
         params.fetch1ToFetch2ForwardDelay),
     f2ToF1(cpu.name() + ".f2ToF1", "prediction",
@@ -69,14 +74,16 @@ Pipeline::Pipeline(MinorCPU &cpu_, const BaseMinorCPUParams &params) :
     eToF1(cpu.name() + ".eToF1", "branch",
         params.executeBranchDelay),
     execute(cpu.name() + ".execute", cpu, params,
-        dToE.output(), eToF1.input()),
+        scalarID ? Latch<ForwardInstData>::Output(dToE.input().inputWire) :
+                   dToE.output(), eToF1.input()),
     decode(cpu.name() + ".decode", cpu, params,
-        f2ToD.output(), dToE.input(), execute.inputBuffer),
+        scalarID ? Latch<ForwardInstData>::Output(f2ToD.input().inputWire) :
+                   f2ToD.output(), dToE.input(), execute.inputBuffer),
     fetch2(cpu.name() + ".fetch2", cpu, params,
         f1ToF2.output(), eToF1.output(), f2ToF1.input(), f2ToD.input(),
         decode.inputBuffer),
     fetch1(cpu.name() + ".fetch1", cpu, params,
-        eToF1.output(), f1ToF2.input(), f2ToF1.output(), fetch2.inputBuffer),
+        eToF1.output(), f1ToF2.input(), f2ToF1.output(), fetch2),
     activityRecorder(cpu.name() + ".activity", Num_StageId,
         /* The max depth of inter-stage FIFOs */
         std::max(params.fetch1ToFetch2ForwardDelay,
@@ -104,6 +111,9 @@ Pipeline::Pipeline(MinorCPU &cpu_, const BaseMinorCPUParams &params) :
         fatal("%s: executeBranchDelay must be >= 1\n",
             cpu.name(), params.executeBranchDelay);
     }
+    fatal_if(params.branchPred->usesRocketPackets() && !scalarID,
+             "Rocket packets require scalar ID: Rocket memory, one thread, "
+             "decode/execute widths and issue limit 1, forwarding delays 1/1");
 }
 
 void
@@ -130,10 +140,52 @@ Pipeline::evaluate()
     /* Note that it's important to evaluate the stages in order to allow
      *  'immediate', 0-time-offset TimeBuffer activity to be visible from
      *  later stages to earlier ones in the same cycle */
-    execute.evaluate();
-    decode.evaluate();
-    fetch2.evaluate();
-    fetch1.evaluate();
+    if (scalarID) {
+        // RocketCore.scala:287-288: IBuf hands decoded instructions to ID.
+        // Fetch2->Decode and Decode->Execute read their input wires in
+        // this cycle: effective delay 0/0 despite config.json's 1/1.
+        // Keep both input queues and their reservation checks for stalls
+        // and macro-ops. Only the normal scalar path falls through.
+        fetch2.evaluate();
+        decode.evaluate();
+        execute.evaluate();
+    } else {
+        execute.evaluate();
+        decode.evaluate();
+        fetch2.evaluate();
+    }
+    // The MEM request already changed the fetch stream. Let the real
+    // WB result correct the speculative state exactly once, before the
+    // target response reaches Fetch2. Exceptions retain the normal path.
+    auto &wb = *eToF1.input().inputWire;
+    if (!mem.isBubble() && wb.isBranch() && wb.inst == mem.inst &&
+        wb.newStreamSeqNum == mem.newStreamSeqNum &&
+        wb.target->fullEquals(*mem.target)) {
+        fetch2.resolveBranch(wb);
+        wb = BranchData::bubble();
+    }
+    mem = execute.memRedirect();
+    if (scalarID) {
+        auto issue = execute.takeScalarIssue();
+        if (wb.isStreamChange() || mem.isStreamChange()) {
+            scalarMem = scalarEx = nullptr;
+        } else {
+            // MEM sees the following EX instruction or the IBuf head.
+            // Keep issue age even for operations with no Minor FU.
+            if (scalarMem && !scalarEx && !issue && scalarMem->isInst() &&
+                !scalarMem->staticInst->isControl() &&
+                !scalarMem->staticInst->isMicroop() &&
+                fetch1.missingSuccessor(scalarMem))
+                fetch2.invalidatePacket(scalarMem);
+            scalarMem = std::move(scalarEx);
+            scalarEx = std::move(issue);
+        }
+    }
+    const bool olderInID = scalarID && (scalarEx ||
+        !fetch2.inputBuffer[0].empty() || !decode.inputBuffer[0].empty() ||
+        !execute.inputBuffer[0].empty());
+    fetch1.evaluate(mem, olderInID);
+    fetch2.endPacketCycle();
 
     if (debug::MinorTrace)
         minorTrace();
@@ -238,7 +290,8 @@ Pipeline::isDrained()
     bool f2_to_d_drained = f2ToD.empty();
     bool d_to_e_drained = dToE.empty();
 
-    bool ret = fetch1_drained && fetch2_drained &&
+    bool ret = !scalarEx && !scalarMem && mem.isBubble() &&
+        fetch1_drained && fetch2_drained &&
         decode_drained && execute_drained &&
         f1_to_f2_drained && f2_to_f1_drained &&
         f2_to_d_drained && d_to_e_drained;

@@ -24,14 +24,22 @@ class RocketBTB : public BranchTargetBuffer
                 BranchType type, StaticInstPtr inst) override;
 
     const BTBLookupResult predict(Addr last, BranchType type, bool taken,
-                                  unsigned &way);
+                                  unsigned &way, bool compressed = false,
+                                  bool s1 = false);
+    void endPacketCycle();
     void begin(uint64_t sn);
-    void unknownTarget() { scans.back().unknown = true; }
+    void killedRead(uint64_t sn, Addr packet, bool direction);
+    unsigned nextPacketWay(Addr packet);
+    bool packetHit(Addr packet) const;
+    const StaticInstPtr packetInst(unsigned way) const
+    { return way == Ways ? nullptr : entries[way].inst; }
+    Addr unknownTarget(Addr s1, unsigned way, bool taken);
     void finish(uint64_t sn);
     void resolve(uint64_t sn, const PCStateBase &target, bool taken);
     bool discard(uint64_t sn);
     void install(Addr last, const PCStateBase &target, BranchType type,
-                 StaticInstPtr inst, unsigned way, bool scan = false);
+                 StaticInstPtr inst, unsigned way, bool scan = false,
+                 uint64_t clearSn = 0);
 
   private:
     static constexpr unsigned Pages = 6;
@@ -53,6 +61,10 @@ class RocketBTB : public BranchTargetBuffer
     std::bitset<Pages> pageValid;
     unsigned nextPage = 0;
     uint32_t plru = 0;
+    // BTB.scala's Pipe(io.resp) is independent of the instruction's
+    // speculative history. A killed S2 still had a real S1 read.
+    unsigned s1Touch = ~0U;
+    unsigned registeredTouch = ~0U;
 
     // Fetch2 may run beyond the two packets between ID and MEM. Keep
     // only the overwritten way and page metadata, not a second BTB.
@@ -65,6 +77,7 @@ class RocketBTB : public BranchTargetBuffer
         std::bitset<Pages> priorValid;
         unsigned priorNext;
         unsigned victim = Ways;
+        unsigned killedWay = Ways;
         Entry displaced;
         Addr last = 0;
         bool keep = false;
@@ -82,8 +95,14 @@ class RocketBTB : public BranchTargetBuffer
     void restore(Scan &scan);
     void latchRead(Addr dest);
     unsigned findPage(Addr pc) const;
-    unsigned findWay(Addr last);
-    unsigned replace(unsigned touch = Ways);
+    struct Matches
+    {
+        std::bitset<Ways> mask;
+        unsigned way = Ways;
+    };
+    Matches match(Addr packet) const;
+    unsigned findWay(Addr last, bool checkSlot = true);
+    unsigned replace(unsigned touch = ~0U);
 };
 
 } // namespace gem5::branch_prediction

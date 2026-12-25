@@ -76,12 +76,15 @@ class Pipeline : public Ticked
 
     /** Allow cycles to be skipped when the pipeline is idle */
     bool allow_idling;
+    const bool scalarID;
 
     Latch<ForwardLineData> f1ToF2;
     Latch<BranchData> f2ToF1;
     Latch<ForwardInstData> f2ToD;
     Latch<ForwardInstData> dToE;
     Latch<BranchData> eToF1;
+    BranchData mem;
+    MinorDynInstPtr scalarEx, scalarMem;
 
     Execute execute;
     Decode decode;

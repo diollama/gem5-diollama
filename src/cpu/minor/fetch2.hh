@@ -45,6 +45,7 @@
 #ifndef __CPU_MINOR_FETCH2_HH__
 #define __CPU_MINOR_FETCH2_HH__
 
+#include <deque>
 #include <vector>
 
 #include "base/named.hh"
@@ -142,6 +143,16 @@ class Fetch2 : public Named
          *  sequence that instructions were extracted from fetched lines. */
         InstSeqNum fetchSeqNum = InstId::firstFetchSeqNum;
 
+        // Prediction already issued for the incoming, not yet decoded packet.
+        MinorDynInstPtr response;
+
+        // ShiftQueue.mask(1) sampled before each accepted packet, not
+        // when the scalar decoder eventually consumes that packet.
+        std::deque<branch_prediction::BPredUnit::PacketScan> scans;
+        Addr nextHalf = MaxAddr;
+        uint16_t lowHalf = 0;
+        bool wrongPath = false;
+
         /** Stream sequence number remembered from last time the
          *  predictionSeqNum changed.  Lines should only be discarded when their
          *  predictionSeqNums disagree with Fetch2::predictionSeqNum *and* they
@@ -180,6 +191,7 @@ class Fetch2 : public Named
 
     /** Pop an element off the input buffer, if there are any */
     void popInput(ThreadID tid);
+    void acceptPacket(const ForwardLineData &line);
 
     /** Dump the whole contents of the input buffer.  Useful after a
      *  prediction changes control flow */
@@ -211,6 +223,20 @@ class Fetch2 : public Named
   public:
     /** Pass on input/buffer data to the output if you can */
     void evaluate();
+    void endPacketCycle()
+    {
+        if (branchPredictor.usesRocketPackets())
+            branchPredictor.endPacketCycle();
+    }
+    const PCStateBase *predictPacket(const ForwardLineData &line);
+    const PCStateBase *partialReplayPC(ThreadID tid, Addr packet);
+    void resolveBranch(const BranchData &branch);
+    void killedPacket(const BranchData &mem, Addr packet)
+    {
+        branchPredictor.killedPacket(mem.threadId, mem.inst->id.fetchSeqNum,
+                                     packet);
+    }
+    void invalidatePacket(const MinorDynInstPtr &inst);
 
     void minorTrace() const;
 

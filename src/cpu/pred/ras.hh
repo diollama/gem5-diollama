@@ -163,6 +163,12 @@ class ReturnAddrStack : public SimObject
      *  */
     const PCStateBase* pop(ThreadID tid, void * &ras_history);
 
+    const PCStateBase *peek(ThreadID tid)
+    {
+        auto &stack = addrStacks[tid];
+        return stack.empty() ? nullptr : stack.top();
+    }
+
     /**
      * The branch (call/return) got squashed.
      * Restores the state of the RAS and delete history

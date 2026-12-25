@@ -119,8 +119,12 @@ class Execute : public Named
 
     const bool rocketMemory;
     branch_prediction::BPredUnit *const rocketPredictor;
+    MinorDynInstPtr scalarIssue;
+    // Fetch already uses this tag; Execute must still retire the old stream.
+    BranchData reservedRedirect;
 
     bool rocketCsrRead(const MinorDynInstPtr &inst) const;
+    bool rocketCsrSlot(const MinorDynInstPtr &inst) const;
 
     /** The FU index of the non-existent costless FU for instructions
      *  which pass the MinorDynInst::isNoCostInst test */
@@ -207,6 +211,8 @@ class Execute : public Named
         std::deque<ForwardInstData> replay;
         Cycles redirectUntil = Cycles(0);
         InstSeqNum lastIssued = 0;
+        // The address can reach the LSQ after the older MMIO response.
+        InstSeqNum busyUncachedSlot = 0;
 
         /** Index that we've completed upto in getInput data.  We can say we're
          *  popInput when this equals getInput()->width() */
@@ -368,6 +374,8 @@ class Execute : public Named
     /** To allow ExecContext to find the LSQ */
     LSQ &getLSQ() { return lsq; }
     bool usesRocketMemory() const { return rocketMemory; }
+    BranchData memRedirect();
+    MinorDynInstPtr takeScalarIssue() { return std::move(scalarIssue); }
 
     /** Does the given instruction have the right stream sequence number
      *  to be committed? */
