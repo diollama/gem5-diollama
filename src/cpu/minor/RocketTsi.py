@@ -24,10 +24,20 @@ class RocketTsiRP(RandomRP):
     boot_rom = Param.Bool(False, "The hart fetches the waiting ROM line itself")
 
 
-class RocketTsiCache(Cache):
+class RocketL2Cache(Cache):
+    type = "RocketL2Cache"
+    cxx_class = "gem5::minor::RocketL2Cache"
+    cxx_header = "cpu/minor/rocket_tsi.hh"
+    clean_copies = Param.Bool(False, "Keep L2 dirty ownership on shared reads")
+
+
+class RocketTsiCache(RocketL2Cache):
     type = "RocketTsiCache"
     cxx_class = "gem5::minor::RocketTsiCache"
     cxx_header = "cpu/minor/rocket_tsi.hh"
+    cxx_exports = [PyBindMethod("htifCommand"), PyBindMethod("resumeHtif")]
+    poll_port = RequestPort("Coherent TSI Get path on the shared L2 bus")
+    tohost = Param.Addr(0, "HTIF mailbox from the loaded ELF, zero disables polling")
     tsi_image = Param.String("Paired RTL ELF describing the host writes")
     boot_rom = Param.Bool(False, "Wait for ROM WFI and post MSIP after loading")
     replacement_policy = RocketTsiRP()

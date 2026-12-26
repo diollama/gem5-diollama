@@ -84,12 +84,15 @@ class RocketDCacheRP : public replacement_policy::Random
  *  data-array update of a killable store waits for the S2 decision. */
 class RocketDCache : public Cache
 {
+    const unsigned releaseBeatBytes;
+    const bool waitForLastGrant;
     Addr grantLine = 0;
     bool grantSecure = false;
     Tick probeReady = 0;
 
   protected:
     void recvTimingReq(PacketPtr pkt) override;
+    void recvTimingResp(PacketPtr pkt) override;
     void satisfyRequest(PacketPtr pkt, CacheBlk *blk,
         bool deferred_response, bool pending_downgrade) override;
 
@@ -100,6 +103,7 @@ class RocketDCache : public Cache
     bool blocksProbe(const PacketPtr pkt, const Port &source);
     bool publish(PacketPtr response);
     bool releasing() const { return !writeBuffer.isEmpty(); }
+    Cycles releaseTail() const;
 };
 
 /* Forward declaration */
@@ -679,6 +683,7 @@ class LSQ : public Named
 
     bool waitForPendingStore(LSQRequestPtr load);
     RocketDCache *release = nullptr;
+    Cycles releaseReady = Cycles(0);
     LSQRequestPtr raw = nullptr;
     Cycles dataPortFree = Cycles(0);
     // The fill outlives the squashed instruction, not its queue slot.

@@ -62,6 +62,10 @@ class RocketDCache(Cache):
     cxx_header = "cpu/minor/lsq.hh"
     cxx_class = "gem5::minor::RocketDCache"
     replacement_policy = RocketDCacheRP()
+    release_beat_bytes = Param.Unsigned(
+        0, "ReleaseData bytes per beat; zero models only the port handoff"
+    )
+    wait_for_last_grant = Param.Bool(False, "Wait for the GrantData tail")
 
 
 class MinorOpClass(SimObject):

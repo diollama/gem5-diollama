@@ -10,6 +10,7 @@
 #include "debug/MinorMem.hh"
 #include "debug/RocketTsi.hh"
 #include "mem/cache/tags/base.hh"
+#include "params/RocketL2Cache.hh"
 #include "params/RocketProbeDomain.hh"
 #include "params/RocketTsiCache.hh"
 #include "params/RocketTsiRP.hh"
@@ -87,9 +88,99 @@ RocketTsiRP::getVictim(const ReplacementCandidates &ways) const
     return ways[instruction ? state & 3 : (state >> 7) & 7];
 }
 
-RocketTsiCache::RocketTsiCache(const RocketTsiCacheParams &p)
-    : Cache(p), image(p.tsi_image), bootRom(p.boot_rom)
+RocketL2Cache::RocketL2Cache(const RocketL2CacheParams &p)
+    : Cache(p), cleanCopies(p.clean_copies)
 {}
+
+void
+RocketL2Cache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
+                             bool deferred_response, bool pending_downgrade)
+{
+    // InclusiveCache MSHR.scala:228-241, DCache.scala:787-797. A read
+    // does not make L1 responsible for writing back L2's dirty data.
+    // Unlike an RTL promotion to T, a later write must transfer ownership via
+    // UpgradeReq, not silently create a second dirty owner above L2.
+    if (cleanCopies && pkt->cmd == MemCmd::ReadSharedReq &&
+        blk->isSet(CacheBlk::DirtyBit))
+        pkt->setHasSharers();
+
+    Cache::satisfyRequest(pkt, blk, deferred_response, pending_downgrade);
+}
+
+RocketTsiCache::RocketTsiCache(const RocketTsiCacheParams &p)
+    : RocketL2Cache(p), image(p.tsi_image), bootRom(p.boot_rom),
+      tohost(p.tohost), pollPort(this, system),
+      pollRequest([this] {
+          pollPort.dmaAction(MemCmd::ReadReq, tohost, sizeof(mailbox),
+              &pollResponse, reinterpret_cast<uint8_t *>(&mailbox), 0);
+      }, name() + ".pollRequest"),
+      pollResponse([this] { completeGet(); }, name() + ".pollResponse")
+{}
+
+Port &
+RocketTsiCache::getPort(const std::string &if_name, PortID idx)
+{
+    if (if_name == "poll_port")
+        return pollPort;
+    return RocketL2Cache::getPort(if_name, idx);
+}
+
+// Testchipip serial link: 32-bit words on the 100 MHz host side of
+// the 1 GHz calibration system. A 164-bit frame takes six transfers.
+static constexpr unsigned HostPeriod = 10;
+static constexpr unsigned FrameWords = (164 + 31) / 32;
+static constexpr unsigned CommandWords = 1 + 2 + 2;
+
+void
+RocketTsiCache::scheduleGet(Tick issue)
+{
+    // Serdes.scala:165-212. Two setup edges and the frame, followed
+    // by the synchronizer and dequeue on the core side.
+    hostIssue = issue;
+    const Cycles forward((2 + FrameWords) * HostPeriod + 4);
+    schedule(pollRequest, issue + cyclesToTicks(forward));
+}
+
+void
+RocketTsiCache::completeGet()
+{
+    // AsyncQueue.scala:81-92,144-162. Publish the registered response
+    // and write pointer. A coincident host edge sees the old pointer.
+    const auto d = uint64_t(ticksToCycles(curTick() - hostIssue));
+    const auto receive = (d + 2) / HostPeriod + 1 + 3 + FrameWords + 1;
+    hostReady = hostIssue + cyclesToTicks(Cycles(receive * HostPeriod));
+    DPRINTF(RocketTsi, "Rocket poll addr=%#x host=%llu bus=%llu "
+            "response=%llu ready=%llu nonzero=%u\n", tohost,
+            (hostIssue - msipTick) / clockPeriod(),
+            (pollRequest.when() - msipTick) / clockPeriod(),
+            (curTick() - msipTick) / clockPeriod(),
+            (hostReady - msipTick) / clockPeriod(), unsigned(mailbox != 0));
+    // TSIToTileLink.scala:103-152. Return the two body words and
+    // turn the host around before sending the next read command.
+    if (!mailbox) {
+        const Cycles next((1 + 2 + 1 + CommandWords) * HostPeriod);
+        scheduleGet(hostReady + cyclesToTicks(next));
+    }
+}
+
+uint64_t
+RocketTsiCache::htifCommand() const
+{
+    return !pollPort.dmaPending() && !pollResponse.scheduled() &&
+        curTick() >= hostReady ? letoh(mailbox) : 0;
+}
+
+void
+RocketTsiCache::resumeHtif()
+{
+    fatal_if(!htifCommand(), "HTIF resumed without a completed request");
+    mailbox = 0;
+    // The functional syscall has posted fromhost. Start on the next
+    // host edge, retaining the phase of the serial clock across calls.
+    const Tick period = cyclesToTicks(Cycles(HostPeriod));
+    const Tick elapsed = curTick() - hostIssue;
+    scheduleGet(hostIssue + (elapsed / period + 1 + CommandWords) * period);
+}
 
 void
 RocketTsiCache::transfer(Addr addr, unsigned size, bool write)
@@ -148,10 +239,15 @@ RocketTsiCache::startup()
 {
     Cache::startup();
     fatal_if(curTick() != 0 || blkSize != 64, "TSI requires a fresh 64B system");
+    fatal_if(bootRom != bool(tohost) || bool(tohost) != pollPort.isConnected(),
+             "HTIF requires a connected poll port and a mailbox");
     if (!bootRom) {
         loadImage();
         return;
     }
+    const bool oneGHz = sim_clock::Frequency % 1000000000 == 0 &&
+        clockPeriod() == sim_clock::Frequency / 1000000000;
+    fatal_if(!oneGHz, "Timed HTIF requires a 1 GHz clock");
     // Functional bootstrap, not serial-link timing. Separate reset and
     // completion so the hart runs the waiting path before MSIP arrives.
     schedule(new EventFunctionWrapper([this] {
@@ -160,6 +256,11 @@ RocketTsiCache::startup()
         loadImage();
         const uint8_t msip[] = {1, 0, 0, 0};
         system->physProxy.writeBlob(0x2000000, msip, sizeof(msip));
+        // MSIP D is one core edge later. Its return crosses the same
+        // serial link, followed by the first command and state transition.
+        msipTick = curTick();
+        const auto host = 1 + 3 + FrameWords + 1 + CommandWords + 1;
+        scheduleGet(msipTick + cyclesToTicks(Cycles(1 + host * HostPeriod)));
         inform("TSI completed, MSIP posted at %llu", curTick());
     }, name() + ".finishLoading", true), clockEdge(Cycles(1024)));
 }

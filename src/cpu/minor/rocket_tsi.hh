@@ -9,6 +9,7 @@
 namespace gem5
 {
 
+struct RocketL2CacheParams;
 struct RocketProbeDomainParams;
 struct RocketTsiCacheParams;
 struct RocketTsiRPParams;
@@ -43,16 +44,41 @@ class RocketTsiRP : public replacement_policy::Random
         const ReplacementCandidates &candidates) const override;
 };
 
-class RocketTsiCache : public Cache
+class RocketL2Cache : public Cache
+{
+    const bool cleanCopies;
+
+  protected:
+    void satisfyRequest(PacketPtr pkt, CacheBlk *blk,
+                        bool deferred_response, bool pending_downgrade) override;
+
+  public:
+    explicit RocketL2Cache(const RocketL2CacheParams &p);
+};
+
+class RocketTsiCache : public RocketL2Cache
 {
     const std::string image;
     const bool bootRom;
+    const Addr tohost;
+    DmaPort pollPort;
+    EventFunctionWrapper pollRequest;
+    EventFunctionWrapper pollResponse;
+    Tick msipTick = 0;
+    Tick hostIssue = 0;
+    Tick hostReady = 0;
+    uint64_t mailbox = 0;
+    void scheduleGet(Tick issue);
+    void completeGet();
     void loadImage();
     void transfer(Addr addr, unsigned size, bool write);
     void loadRange(Addr addr, Addr size);
 
   public:
     explicit RocketTsiCache(const RocketTsiCacheParams &p);
+    Port &getPort(const std::string &name, PortID idx) override;
+    uint64_t htifCommand() const;
+    void resumeHtif();
     void startup() override;
 };
 

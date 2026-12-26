@@ -83,8 +83,24 @@ RocketDCacheRP::reset(
 }
 
 RocketDCache::RocketDCache(const RocketDCacheParams &params)
-    : Cache(params)
-{}
+    : Cache(params), releaseBeatBytes(params.release_beat_bytes),
+      waitForLastGrant(params.wait_for_last_grant)
+{
+    fatal_if(releaseBeatBytes && blkSize % releaseBeatBytes,
+             "ReleaseData beats must cover a whole cache line");
+}
+
+Cycles
+RocketDCache::releaseTail() const
+{
+    if (!releaseBeatBytes)
+        return Cycles(0);
+    // DCache.scala:776-781,793-798,853-891. After S2, enter writeback,
+    // read the data array, stream the line and update the victim tag.
+    // RocketCore.scala:887-891 samples req.ready in a register before ID.
+    return Cycles(1) + dataLatency + Cycles(blkSize / releaseBeatBytes) +
+        Cycles(1) + Cycles(1);
+}
 
 bool
 RocketDCache::blocksProbe(const PacketPtr pkt, const Port &source)
@@ -144,6 +160,28 @@ RocketDCache::recvTimingReq(PacketPtr pkt)
         }
     }
     Cache::recvTimingReq(pkt);
+}
+
+void
+RocketDCache::recvTimingResp(PacketPtr pkt)
+{
+    // DCache.scala:648-658 clears cached_grant_wait only at d_last.
+    // Consume the non-overlapping part of the actual transfer delay
+    // before the critical-word response. Keep the fill ready tick intact.
+    const Tick response = cyclesToTicks(responseLatency);
+    if (waitForLastGrant && !pkt->req->isUncacheable() && pkt->isRead() &&
+        pkt->hasData() && pkt->getSize() == blkSize &&
+        pkt->payloadDelay > response) {
+        const Tick wait = pkt->payloadDelay - response;
+        DPRINTF(MinorMem, "Rocket first beat %#x payload=%llu\n",
+                pkt->getAddr(), pkt->payloadDelay);
+        pkt->payloadDelay = response;
+        schedule(new EventFunctionWrapper(
+            [this, pkt] { Cache::recvTimingResp(pkt); },
+            name() + ".grantTail", true), curTick() + wait);
+        return;
+    }
+    Cache::recvTimingResp(pkt);
 }
 
 void
@@ -1774,9 +1812,14 @@ LSQ::step()
 {
     // Classic WritebackDirty has no response. Observe actual handoff
     // to the downstream port, never label it a TileLink ReleaseAck.
-    if (release && !release->releasing()) {
+    if (release && !release->releasing() && !releaseReady) {
         DPRINTF(MinorMem, "Rocket release accepted\n");
+        releaseReady = cpu.curCycle() + release->releaseTail();
+    }
+    if (release && releaseReady && cpu.curCycle() >= releaseReady) {
+        DPRINTF(MinorMem, "Rocket release complete\n");
         release = nullptr;
+        releaseReady = Cycles(0);
     }
     if (execute.usesRocketMemory())
         storeBuffer.step();
