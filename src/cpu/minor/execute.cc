@@ -660,6 +660,54 @@ Execute::takeInterrupt(ThreadID thread_id, BranchData &branch)
     return interrupt != NoFault;
 }
 
+// RocketCore.scala:398-415. Only the adjacent integer EX producer can
+// supply mem_reg_wdata. The oldest in-flight instruction has committed
+// inputs; deferred writers are interlocked at issue, not previewed here.
+// If an older instruction still heads the queue, the producer is not
+// eligible: instToWaitFor blocks the transfer until that producer is
+// itself at the head or has retired. Never preview through a stalled head.
+static bool
+canForwardAlu(const MinorDynInstPtr &head, const MinorDynInstPtr &mem)
+{
+    if (!head->isInst() || !mem->isMemRef() ||
+        head->id.threadId != mem->id.threadId ||
+        head->id.streamSeqNum != mem->id.streamSeqNum ||
+        head->id.execSeqNum != mem->instToWaitFor ||
+        head->id.execSeqNum + 1 != mem->id.execSeqNum ||
+        head->extraCommitDelay || head->extraCommitDelayExpr)
+        return false;
+
+    const auto &op = head->staticInst;
+    if (op->opClass() != IntAluOp || op->isControl() || op->isMicroop() ||
+        op->isNonSpeculative() || op->isSerializeBefore() ||
+        op->isSerializeAfter() || op->numDestRegs() != 1 ||
+        !op->destRegIdx(0).is(IntRegClass) || !op->destRegIdx(0).index())
+        return false;
+
+    // Exclude SYSTEM, custom, FP and memory instructions even if they
+    // have an integer destination. M-extension ops have distinct FUs.
+    const unsigned opcode = op->getEMI() & 127;
+    return op->size() == 2 || opcode == 0x13 || opcode == 0x1b ||
+        opcode == 0x33 || opcode == 0x3b || opcode == 0x37 || opcode == 0x17;
+}
+
+class ForwardedMemContext : public ExecContext
+{
+  public:
+    using ExecContext::ExecContext;
+    using ExecContext::getRegOperand;
+    const RegId *dest = nullptr;
+    RegVal result = 0;
+
+    RegVal
+    getRegOperand(const StaticInst *si, int idx) override
+    {
+        if (dest && si->srcRegIdx(idx) == *dest)
+            return result;
+        return ExecContext::getRegOperand(si, idx);
+    }
+};
+
 bool
 Execute::executeMemRefInst(MinorDynInstPtr inst, BranchData &branch,
     bool &passed_predicate, Fault &fault)
@@ -677,7 +725,24 @@ Execute::executeMemRefInst(MinorDynInstPtr inst, BranchData &branch,
         ThreadContext *thread = cpu.getContext(inst->id.threadId);
         std::unique_ptr<PCStateBase> old_pc(thread->pcState().clone());
 
-        ExecContext context(cpu, *cpu.threads[inst->id.threadId], *this, inst);
+        auto &simple = *cpu.threads[inst->id.threadId];
+        const auto head = executeInfo[inst->id.threadId].inFlightInsts->front().inst;
+        const bool forward = rocketMemory && rocketPredictor &&
+            cpu.numThreads == 1 && canForwardAlu(head, inst);
+        RegVal result = 0;
+        if (forward) {
+            // Capture the ISA result without writing the architectural rd.
+            MulDivContext preview(cpu, simple, *this, head);
+            auto err = head->staticInst->execute(&preview, nullptr);
+            fatal_if(err != NoFault, "Unexpected integer ALU preview fault");
+            result = preview.result;
+        }
+        ForwardedMemContext context(cpu, simple, *this, inst);
+        if (forward) {
+            context.dest = &head->staticInst->destRegIdx(0);
+            context.result = result;
+            DPRINTF(MinorMem, "EX bypass %s to %s\n", *head, *inst);
+        }
 
         DPRINTF(MinorExecute, "Initiating memRef inst: %s\n", *inst);
 
@@ -1668,7 +1733,9 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     !fu_inst->inLSQ &&
                     fu_inst->canEarlyIssue &&
                     ex_info.streamSeqNum == fu_inst->id.streamSeqNum &&
-                    head_exec_seq_num > fu_inst->instToWaitFor &&
+                    (head_exec_seq_num > fu_inst->instToWaitFor ||
+                     (rocketMemory && rocketPredictor && cpu.numThreads == 1 &&
+                      canForwardAlu(inst, fu_inst))) &&
                     // RocketCore.scala:572,599-601,977: a MEM redirect
                     // kills the following EX request in S1. Classic
                     // misses cannot be withdrawn after sendTimingReq.
