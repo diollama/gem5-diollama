@@ -461,7 +461,7 @@ Fetch2::acceptPacket(const ForwardLineData &line)
 }
 
 void
-Fetch2::evaluate()
+Fetch2::evaluate(bool scalar_id_busy, bool memory_stall)
 {
     if (!inp.outputWire->isBubble()) {
         const auto tid = inp.outputWire->id.threadId;
@@ -480,7 +480,7 @@ Fetch2::evaluate()
     for (ThreadID tid = 0; tid < cpu.numThreads; tid++) {
         Fetch2ThreadInfo &thread = fetchInfo[tid];
 
-        thread.blocked = !nextStageReserve[tid].canReserve();
+        thread.blocked = memory_stall || !nextStageReserve[tid].canReserve();
 
         const ForwardLineData *line_in = getInput(tid);
 
@@ -547,6 +547,12 @@ Fetch2::evaluate()
                 (!fetch_info.havePC || set_pc) && !line_in->isFault() &&
                 line_in->lineWidth == 4 &&
                 line_in->fetchAddr == line_in->lineBaseAddr + 2;
+
+            // IBuf.scala:39-61,85-104. A predicted target cannot use
+            // the same FQ dequeue as its still queued predecessor. Leave
+            // its first half in the FQ; S2 has already scanned it above.
+            if (upperEntry && scalar_id_busy && !set_pc && !discard_line)
+                break;
 
             if (!discard_line && (!fetch_info.havePC || set_pc)) {
                 /* Set the inputIndex to be the MachInst-aligned offset

@@ -222,7 +222,7 @@ class Fetch2 : public Named
 
   public:
     /** Pass on input/buffer data to the output if you can */
-    void evaluate();
+    void evaluate(bool scalar_id_busy = false, bool memory_stall = false);
     void endPacketCycle()
     {
         if (branchPredictor.usesRocketPackets())

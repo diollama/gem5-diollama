@@ -401,10 +401,12 @@ Fetch1::advancePackets(bool olderInID)
     auto &thread = fetchInfo[0];
     auto &fq = nextStageReserve[0];
 
-    // ICache.scala: tag write owns the port on the final refill beat.
+    // ICache.scala:383-391,423. The last refill beat owns the tag port.
+    // BaseCache::handleFill includes fillLatency in getWhenReady(), so
+    // that tick is the first available lookup, not the last busy beat.
     // The original response is a wakeup, never an instruction packet.
     if (p.owner && p.owner->isComplete() &&
-        (p.ready ? curTick() > *p.ready : p.killed)) {
+        (p.ready ? curTick() >= *p.ready : p.killed)) {
         p.owner.reset();
         p.ready.reset();
         p.killed = false;

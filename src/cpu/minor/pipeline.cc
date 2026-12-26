@@ -146,7 +146,15 @@ Pipeline::evaluate()
         // this cycle: effective delay 0/0 despite config.json's 1/1.
         // Keep both input queues and their reservation checks for stalls
         // and macro-ops. Only the normal scalar path falls through.
-        fetch2.evaluate();
+        // RocketCore.scala:887-901 holds a memory instruction in ID.
+        // While it waits, Minor's downstream queues must not drain the
+        // five-packet FQ and expose younger branches to an extra scan.
+        auto &id = execute.inputBuffer[0];
+        const bool memory_stall = execute.getLSQ().waitingForGrant() &&
+            !id.empty() && id.front().insts[0]->isMemRef() &&
+            execute.instIsRightStream(id.front().insts[0]);
+        fetch2.evaluate(!decode.inputBuffer[0].empty() || !id.empty(),
+                        memory_stall);
         decode.evaluate();
         execute.evaluate();
     } else {

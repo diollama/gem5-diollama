@@ -350,6 +350,30 @@ conditionalTaken(const StaticInstPtr &inst, ThreadContext &thread)
     }
 }
 
+static std::unique_ptr<PCStateBase>
+redirectTarget(MinorDynInstPtr inst, ThreadContext *thread)
+{
+    const auto &op = inst->staticInst;
+    if (!op->isControl() || op->isMicroop() || op->isSerializeAfter())
+        return nullptr;
+    auto npc = std::unique_ptr<PCStateBase>(inst->pc->clone());
+    if (op->isCondCtrl() && !conditionalTaken(op, *thread))
+        op->advancePC(*npc);
+    else if (op->isDirectCtrl())
+        npc = op->branchTarget(*inst->pc);
+    else if (op->isIndirectCtrl() && op->numSrcRegs() &&
+             op->srcRegIdx(0).is(IntRegClass))
+        npc = op->branchTarget(thread);
+    else
+        return nullptr;
+
+    const Addr predicted = inst->predictedTaken ?
+        inst->predictedTarget->instAddr() : inst->pc->instAddr() + op->size();
+    if (predicted == npc->instAddr())
+        return nullptr;
+    return npc;
+}
+
 BranchData
 Execute::memRedirect()
 {
@@ -369,25 +393,12 @@ Execute::memRedirect()
         inst->extraCommitDelay || inst->extraCommitDelayExpr)
         return BranchData::bubble();
 
-    const auto &op = inst->staticInst;
-    if (!op->isControl() || op->isMicroop() || op->isSerializeAfter())
+    auto npc = redirectTarget(inst, cpu.getContext(0));
+    if (!npc)
         return BranchData::bubble();
-    auto *thread = cpu.getContext(0);
-    auto npc = std::unique_ptr<PCStateBase>(inst->pc->clone());
-    if (op->isCondCtrl() && !conditionalTaken(op, *thread))
-        op->advancePC(*npc);
-    else if (op->isDirectCtrl())
-        npc = op->branchTarget(*inst->pc);
-    else if (op->isIndirectCtrl() && op->numSrcRegs() &&
-             op->srcRegIdx(0).is(IntRegClass))
-        npc = op->branchTarget(thread);
-    else
-        return BranchData::bubble();
-
     const Addr predicted = inst->predictedTaken ?
-        inst->predictedTarget->instAddr() : inst->pc->instAddr() + op->size();
-    if (predicted == npc->instAddr())
-        return BranchData::bubble();
+        inst->predictedTarget->instAddr() :
+        inst->pc->instAddr() + inst->staticInst->size();
     DPRINTF(Branch, "Rocket MEM sn=%llu pc=%#x predicted=%#x npc=%#x\n",
             inst->id.fetchSeqNum, inst->pc->instAddr(), predicted,
             npc->instAddr());
@@ -1657,7 +1668,19 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     !fu_inst->inLSQ &&
                     fu_inst->canEarlyIssue &&
                     ex_info.streamSeqNum == fu_inst->id.streamSeqNum &&
-                    head_exec_seq_num > fu_inst->instToWaitFor)
+                    head_exec_seq_num > fu_inst->instToWaitFor &&
+                    // RocketCore.scala:572,599-601,977: a MEM redirect
+                    // kills the following EX request in S1. Classic
+                    // misses cannot be withdrawn after sendTimingReq.
+                    // Match memRedirect(): only the oldest live control
+                    // can resolve with committed operands. The scalar
+                    // commit loop reloads the head after each retirement,
+                    // including the transfer-only pass. A deeper branch
+                    // cannot redirect yet; do not predict its outcome here.
+                    !(rocketMemory && rocketPredictor && cpu.numThreads == 1 &&
+                      inst != fu_inst && inst->triedToPredict &&
+                      instIsRightStream(inst) && !inst->isFault() &&
+                      redirectTarget(inst, cpu.getContext(thread_id))))
                 {
                     DPRINTF(MinorExecute, "Issuing mem ref early"
                         " inst: %s instToWaitFor: %d\n",
