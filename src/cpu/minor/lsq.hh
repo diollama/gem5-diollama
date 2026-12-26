@@ -84,6 +84,10 @@ class RocketDCacheRP : public replacement_policy::Random
  *  data-array update of a killable store waits for the S2 decision. */
 class RocketDCache : public Cache
 {
+    Addr grantLine = 0;
+    bool grantSecure = false;
+    Tick probeReady = 0;
+
   protected:
     void recvTimingReq(PacketPtr pkt) override;
     void satisfyRequest(PacketPtr pkt, CacheBlk *blk,
@@ -91,6 +95,9 @@ class RocketDCache : public Cache
 
   public:
     explicit RocketDCache(const RocketDCacheParams &params);
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
+    bool blocksProbe(const PacketPtr pkt, const Port &source);
     bool publish(PacketPtr response);
     bool releasing() const { return !writeBuffer.isEmpty(); }
 };

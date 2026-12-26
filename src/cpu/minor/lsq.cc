@@ -86,6 +86,42 @@ RocketDCache::RocketDCache(const RocketDCacheParams &params)
     : Cache(params)
 {}
 
+bool
+RocketDCache::blocksProbe(const PacketPtr pkt, const Port &source)
+{
+    if (&source == &memSidePort)
+        return false;
+
+    const Addr line = pkt->getBlockAddr(blkSize);
+    auto *owner = mshrQueue.findMatch(line, pkt->isSecure());
+    return (owner && owner->inService && owner->needsWritable()) ||
+        (grantLine == line && grantSecure == pkt->isSecure() &&
+         curTick() < probeReady);
+}
+
+void
+RocketDCache::serialize(CheckpointOut &cp) const
+{
+    Cache::serialize(cp);
+    // A drained MSHR leaves only the absolute probe deadline, not data.
+    if (probeReady > curTick()) {
+        SERIALIZE_SCALAR(probeReady);
+        SERIALIZE_SCALAR(grantLine);
+        SERIALIZE_SCALAR(grantSecure);
+    }
+}
+
+void
+RocketDCache::unserialize(CheckpointIn &cp)
+{
+    Cache::unserialize(cp);
+    probeReady = 0;
+    if (optParamIn(cp, "probeReady", probeReady, false)) {
+        UNSERIALIZE_SCALAR(grantLine);
+        UNSERIALIZE_SCALAR(grantSecure);
+    }
+}
+
 void
 RocketDCache::recvTimingReq(PacketPtr pkt)
 {
@@ -120,10 +156,16 @@ RocketDCache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
             // DCache.s2_store_valid: a refill acquires permission, but
             // only a surviving hit may modify the line. As for an
             // exclusive prefetch, honor snoops promised by the MSHR.
-            if (deferred_response)
+            if (deferred_response) {
                 blk->setCoherenceBits(CacheBlk::DirtyBit);
-            else
+                // HellaCache.scala:84, DCache.scala:645-658. Grant
+                // edge plus seven more cycles, even if replay is killed.
+                grantLine = pkt->getBlockAddr(blkSize);
+                grantSecure = pkt->isSecure();
+                probeReady = clockEdge(Cycles(8));
+            } else {
                 req->pendingWrite = this;
+            }
             return;
         }
     }

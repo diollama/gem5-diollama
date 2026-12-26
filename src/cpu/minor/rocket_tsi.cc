@@ -5,17 +5,49 @@
 
 #include "base/loader/object_file.hh"
 #include "base/trace.hh"
+#include "cpu/minor/lsq.hh"
 #include "cpu/thread_context.hh"
+#include "debug/MinorMem.hh"
 #include "debug/RocketTsi.hh"
 #include "mem/cache/tags/base.hh"
+#include "params/RocketProbeDomain.hh"
 #include "params/RocketTsiCache.hh"
 #include "params/RocketTsiRP.hh"
+#include "sim/byteswap.hh"
+#include "sim/core.hh"
 #include "sim/system.hh"
 
 namespace gem5
 {
 namespace minor
 {
+
+RocketProbeDomain::RocketProbeDomain(const RocketProbeDomainParams &p)
+    : CoherentXBar(p), caches(p.caches)
+{}
+
+bool
+RocketProbeDomain::recvTimingReq(PacketPtr pkt, PortID port)
+{
+    // DCache.scala:743-747. Classic snoops cannot nack once broadcast.
+    // Retry the initiator before acquiring a layer or looking up snoops.
+    // Writebacks, snoop responses and grants never depend on this hold.
+    if (!pkt->isExpressSnoop() && !pkt->isEviction() &&
+        !pkt->isWriteback() && pkt->needsResponse()) {
+        auto *src = cpuSidePorts[port];
+        for (auto *cache : caches) {
+            if (cache->blocksProbe(pkt, src->getPeer())) {
+                DPRINTF(MinorMem, "Defer probe from %s for %#x\n",
+                        src->getPeer().name(), pkt->getAddr());
+                schedule(new EventFunctionWrapper(
+                    [src] { src->sendRetryReq(); }, name() + ".probeRetry",
+                    true), clockEdge(Cycles(1)));
+                return false;
+            }
+        }
+    }
+    return CoherentXBar::recvTimingReq(pkt, port);
+}
 
 RocketTsiRP::RocketTsiRP(const RocketTsiRPParams &p)
     : replacement_policy::Random(p), instruction(p.instruction)

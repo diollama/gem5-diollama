@@ -59,7 +59,8 @@ if env['CONF']['BUILD_ISA']:
     Source('pipeline.cc')
     Source('scoreboard.cc')
     Source('stats.cc')
-    SimObject('RocketTsi.py', sim_objects=['RocketTsiCache', 'RocketTsiRP'])
+    SimObject('RocketTsi.py', sim_objects=[
+        'RocketProbeDomain', 'RocketTsiCache', 'RocketTsiRP'])
     Source('rocket_tsi.cc')
     DebugFlag('RocketTsi')
 
