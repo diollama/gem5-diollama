@@ -1383,6 +1383,8 @@ Execute::commitInst(MinorDynInstPtr inst, bool early_memory_issue,
             // No PC advance, barrier completion or speculative side effect.
             // The live FU head keeps Execute ticking and is interruptible.
             stall->observeWait(thread);
+            if (rocketPredictor && inst->staticInst->isFullMemBarrier())
+                executeInfo[thread_id].waitingFence = inst->id.execSeqNum;
             fault = NoFault;
             return false;
         }
@@ -1920,8 +1922,14 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
 
         /* Handle per-cycle instruction counting */
         if (committed_inst) {
+            // An interlocked Rocket fence retires in WB. Do not let
+            // the next instruction consume that same scalar slot.
+            const bool waited = ex_info.waitingFence &&
+                ex_info.waitingFence == inst->id.execSeqNum;
+            if (waited)
+                ex_info.waitingFence = 0;
             bool is_no_cost_inst = inst->isNoCostInst() &&
-                !rocketCsrSlot(inst);
+                !rocketCsrSlot(inst) && !waited;
 
             /* Don't show no cost instructions as having taken a commit
              *  slot */

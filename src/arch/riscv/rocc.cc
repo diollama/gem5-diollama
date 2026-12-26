@@ -148,7 +148,8 @@ Fault
 roccFence(ThreadContext *tc)
 {
     RoccAccelerator *accelerator = find(tc);
-    if (accelerator && accelerator->attachedTo(tc) && accelerator->busy()) {
+    if (accelerator && accelerator->attachedTo(tc) &&
+        accelerator->fenceBlocked(tc)) {
         return std::make_shared<RoccFenceRetry>(accelerator);
     }
     return NoFault;

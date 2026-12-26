@@ -190,6 +190,7 @@ class Execute : public Named
 
         /** CSR reads block until WB; a RoCC result can outlive WB. */
         uint32_t pendingCounters = 0;
+        InstSeqNum waitingFence = 0;
         std::deque<std::pair<Cycles, uint32_t>> counterResponses;
         // One reservation from ID until squash or the late integer write.
         MinorDynInstPtr mulDiv;

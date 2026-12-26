@@ -90,6 +90,16 @@ class RoccAccelerator
 
     /** True while any accepted command has not completed. */
     virtual bool busy() const = 0;
+
+    /**
+     * True while a FENCE on @tc must still wait: busy(), or the host core's
+     * own path from its interlock stage to retirement after busy() fell.
+     */
+    virtual bool
+    fenceBlocked(ThreadContext *)
+    {
+        return busy();
+    }
     virtual void
     observeFenceWait(ThreadContext *)
     {}
