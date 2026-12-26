@@ -104,6 +104,10 @@ class Cache : public BaseCache
     void serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt,
                             CacheBlk *blk) override;
 
+    // For a cache whose refill path streams data to a wider upstream port.
+    void serviceFillTargets(MSHR *mshr, PacketPtr pkt, CacheBlk *blk,
+                            Tick first_delay, Tick line_tail);
+
     void recvTimingSnoopReq(PacketPtr pkt) override;
 
     void recvTimingSnoopResp(PacketPtr pkt) override;

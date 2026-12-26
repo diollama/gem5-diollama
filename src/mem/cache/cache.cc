@@ -699,6 +699,13 @@ Cache::recvAtomic(PacketPtr pkt)
 void
 Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
 {
+    serviceFillTargets(mshr, pkt, blk, 0, 0);
+}
+
+void
+Cache::serviceFillTargets(MSHR *mshr, PacketPtr pkt, CacheBlk *blk,
+                          Tick first_delay, Tick line_tail)
+{
     QueueEntry::Target *initial_tgt = mshr->getTarget();
     // First offset for critical word first calculations
     const int initial_offset = initial_tgt->pkt->getOffset(blkSize);
@@ -732,10 +739,11 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
     for (auto &target: targets) {
         Packet *tgt_pkt = target.pkt;
         switch (target.source) {
-          case MSHR::Target::FromCPU:
+          case MSHR::Target::FromCPU: {
             from_core = true;
 
             Tick completion_time;
+            Tick response_tail = 0;
             // Here we charge on completion_time the delay of the xbar if the
             // packet comes from it, charged on headerDelay.
             completion_time = pkt->headerDelay;
@@ -811,6 +819,11 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
                 // the core.
                 completion_time += clockEdge(responseLatency) +
                     (transfer_offset ? pkt->payloadDelay : 0);
+                if (tgt_pkt->isRead() && pkt->hasData()) {
+                    completion_time += first_delay;
+                    if (!transfer_offset && tgt_pkt->getSize() == blkSize)
+                        response_tail = line_tail;
+                }
 
                 assert(!tgt_pkt->req->isUncacheable());
 
@@ -903,9 +916,11 @@ Cache::serviceMSHRTargets(MSHR *mshr, const PacketPtr pkt, CacheBlk *blk)
                         tgt_pkt->print());
             }
             // Reset the bus additional time as it is now accounted for
-            tgt_pkt->headerDelay = tgt_pkt->payloadDelay = 0;
+            tgt_pkt->headerDelay = 0;
+            tgt_pkt->payloadDelay = response_tail;
             cpuSidePort.schedTimingResp(tgt_pkt, completion_time);
             break;
+          }
 
           case MSHR::Target::FromPrefetcher:
             assert(tgt_pkt->cmd == MemCmd::HardPFReq);

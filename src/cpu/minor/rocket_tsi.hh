@@ -49,6 +49,9 @@ class RocketL2Cache : public Cache
     const bool cleanCopies;
 
   protected:
+    void handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk,
+                             Tick forward_time, Tick request_time) override;
+    void serviceMSHRTargets(MSHR *mshr, PacketPtr pkt, CacheBlk *blk) override;
     void satisfyRequest(PacketPtr pkt, CacheBlk *blk,
                         bool deferred_response, bool pending_downgrade) override;
 

@@ -93,6 +93,43 @@ RocketL2Cache::RocketL2Cache(const RocketL2CacheParams &p)
 {}
 
 void
+RocketL2Cache::handleTimingReqMiss(PacketPtr pkt, CacheBlk *blk,
+                                   Tick forward_time, Tick request_time)
+{
+    // forward_time already includes the inner bus and directory read.
+    // MSHR.scala:539-541 registers the metadata before scheduling;
+    // SourceA.scala:40-47 buffers the outer A, then the bridge drives AR.
+    if (!pkt->req->isUncacheable() && !pkt->isEviction() &&
+        !pkt->isWriteback() && !pkt->isUpgrade() &&
+        (pkt->isRead() || pkt->isWrite()) && pkt->cmd != MemCmd::WriteLineReq) {
+        constexpr Cycles metadata(1), outerA(1), axiAddress(1);
+        forward_time += cyclesToTicks(metadata + outerA + axiAddress);
+    }
+    Cache::handleTimingReqMiss(pkt, blk, forward_time, request_time);
+}
+
+void
+RocketL2Cache::serviceMSHRTargets(MSHR *mshr, PacketPtr pkt, CacheBlk *blk)
+{
+    if (!blk || !pkt->hasData() || pkt->isError() ||
+        pkt->req->isUncacheable() || pkt->getSize() != blkSize) {
+        Cache::serviceMSHRTargets(mshr, pkt, blk);
+        return;
+    }
+    // MSHR.scala:482-490 allows the first beat to start SourceD. The
+    // response bus and responseLatency already cover SinkD and dispatch.
+    // SourceD.scala:110-122 reads the banks through a two-stage pipeline.
+    // Four 16-byte inner beats consume pairs of 8-byte outer beats. Only
+    // the intervals after the first pair remain. BaseXBar::calcPacketTiming
+    // takes max(payloadDelay, link time), not their sum.
+    constexpr unsigned outerBytes = 8, innerBytes = 16;
+    const Cycles tail((divCeil(blkSize, innerBytes) - 1) *
+                      (innerBytes / outerBytes));
+    serviceFillTargets(mshr, pkt, blk, cyclesToTicks(dataLatency),
+                       cyclesToTicks(tail));
+}
+
+void
 RocketL2Cache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
                              bool deferred_response, bool pending_downgrade)
 {
