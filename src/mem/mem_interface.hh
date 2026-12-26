@@ -287,6 +287,8 @@ class MemInterface : public AbstractMemory
      */
     virtual Tick commandOffset() const = 0;
 
+    Tick deviceClockPeriod() const { return tCK; }
+
     /**
      * Check if a burst operation can be issued to the interface
      *

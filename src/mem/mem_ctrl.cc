@@ -40,6 +40,8 @@
 
 #include "mem/mem_ctrl.hh"
 
+#include <algorithm>
+
 #include "base/trace.hh"
 #include "debug/DRAM.hh"
 #include "debug/Drain.hh"
@@ -61,6 +63,7 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
     qos::MemCtrl(p),
     port(name() + ".port", *this), isTimingMode(false),
     retryRdReq(false), retryWrReq(false),
+    writeQueueForwarding(p.write_queue_forwarding),
     nextReqEvent([this] {processNextReqEvent(dram, respQueue,
                          respondEvent, nextReqEvent, retryWrReq);}, name()),
     respondEvent([this] {processRespondEvent(dram, respQueue,
@@ -76,6 +79,7 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
     frontendLatency(p.static_frontend_latency),
     backendLatency(p.static_backend_latency),
     commandWindow(p.command_window),
+    dramSim2Axi(p.dramsim2_axi),
     prevArrival(0),
     stats(*this)
 {
@@ -85,6 +89,12 @@ MemCtrl::MemCtrl(const MemCtrlParams &p) :
     writeQueue.resize(p.qos_priorities);
 
     dram->setCtrl(this, commandWindow);
+    fatal_if(dramSim2Axi && numPriorities() != 1,
+             "The DRAMSim2 transaction queue has a single priority");
+    fatal_if(dramSim2Axi && (commandWindow != dram->deviceClockPeriod() ||
+             frontendLatency || backendLatency),
+             "DRAMSim2 AXI needs a one-CK command window and zero static "
+             "controller delays");
 
     // perform a basic check of the write thresholds
     if (p.write_low_thresh_perc >= p.write_high_thresh_perc)
@@ -117,7 +127,9 @@ MemCtrl::startup()
         // have to worry about negative values when computing the time for
         // the next request, this will add an insignificant bubble at the
         // start of simulation
-        dram->nextBurstAt = curTick() + dram->commandOffset();
+        // The AXI bridge already schedules the first transaction. A
+        // fictitious PRE + ACT here stalls the first RD on a fast CPU.
+        dram->nextBurstAt = curTick() + (dramSim2Axi ? 0 : dram->commandOffset());
     }
 }
 
@@ -221,7 +233,8 @@ MemCtrl::addToReadQueue(PacketPtr pkt,
         Addr burst_addr = burstAlign(addr, mem_intr);
         // if the burst address is not present then there is no need
         // looking any further
-        if (isInWriteQueue.find(burst_addr) != isInWriteQueue.end()) {
+        if (writeQueueForwarding &&
+            isInWriteQueue.find(burst_addr) != isInWriteQueue.end()) {
             for (const auto& vec : writeQueue) {
                 for (const auto& p : vec) {
                     // check if the read is subsumed in the write queue
@@ -435,6 +448,24 @@ MemCtrl::recvTimingReq(PacketPtr pkt)
     unsigned offset = pkt->getAddr() & (burst_size - 1);
     unsigned int pkt_count = divCeil(offset + size, burst_size);
 
+    // DRAMSim2 queues a real read even when the preceding write has
+    // already updated backing storage. Check all bursts before accepting
+    // any of them. A retry rechecks the entire packet, including merges.
+    if (!writeQueueForwarding && pkt->isRead() && !pkt->isWrite()) {
+        Addr burst = burstAlign(pkt->getAddr(), dram);
+        for (unsigned i = 0; i < pkt_count; ++i, burst += burst_size) {
+            if (!isInWriteQueue.count(burst))
+                continue;
+            assert(!writeBeforeRead);
+            writeBeforeRead = burst;
+            DPRINTF(MemCtrl, "Read awaits queued write %#x\n", burst);
+            stats.numRdRetry++;
+            if (!nextReqEvent.scheduled())
+                schedule(nextReqEvent, curTick());
+            return false;
+        }
+    }
+
     // run the QoS scheduler and assign a QoS priority value to the packet
     qosSchedule( { &readQueue, &writeQueue }, burst_size, pkt);
 
@@ -509,14 +540,14 @@ MemCtrl::processRespondEvent(MemInterface* mem_intr,
             // so we can now respond to the requestor
             // @todo we probably want to have a different front end and back
             // end latency for split packets
-            accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency,
+            accessAndRespond(mem_pkt->pkt, readReturnDelay(mem_pkt->pkt),
                              mem_intr);
             delete mem_pkt->burstHelper;
             mem_pkt->burstHelper = NULL;
         }
     } else {
         // it is not a split packet
-        accessAndRespond(mem_pkt->pkt, frontendLatency + backendLatency,
+        accessAndRespond(mem_pkt->pkt, readReturnDelay(mem_pkt->pkt),
                          mem_intr);
     }
 
@@ -682,6 +713,9 @@ MemCtrl::getBurstWindow(Tick cmd_tick)
 Tick
 MemCtrl::verifySingleCmd(Tick cmd_tick, Tick max_cmds_per_burst, bool row_cmd)
 {
+    if (dramSim2Axi)
+        cmd_tick = divCeil(std::max(cmd_tick, commandFloor), commandWindow)
+            * commandWindow;
     // start with assumption that there is no contention on command bus
     Tick cmd_at = cmd_tick;
 
@@ -792,6 +826,54 @@ MemCtrl::inWriteBusState(bool next_state, const MemInterface* mem_intr) const
     }
 }
 
+bool
+MemCtrl::waitForTransaction(const MemPacket &pkt, Event &event)
+{
+    if (!dramSim2Axi)
+        return false;
+
+    // mm_dramsim2.cc:94-109,121-130. AR is queued after dispatch.
+    // A write is submitted on W.last on the 64-bit AXI channel.
+    const Tick beats = divCeil(unsigned(pkt.size), 8U);
+    const Tick cpu = divCeil(pkt.entryTime, clockPeriod()) +
+        (pkt.isRead() ? 1 : beats - 1);
+    // ClockDomain.cpp:68-87. Update k runs on CPU floor(k * Fcpu / Fmem).
+    // Its inverse is ceil(n * Fmem / Fcpu), including when several
+    // consecutive updates run on one CPU edge. Keep command slots in CK.
+    const Tick hz = sim_clock::Frequency / commandWindow;
+    const Tick update = (static_cast<__uint128_t>(cpu) * hz +
+                         frequency() - 1) / frequency();
+    const Tick admit = std::max(update * commandWindow, nextTransaction);
+    if (curTick() < admit) {
+        if (!event.scheduled())
+            schedule(event, admit);
+        return true;
+    }
+    // MemoryController.cpp:285,493-559: command selection precedes
+    // transaction conversion. At most one conversion per DRAM cycle.
+    nextTransaction = admit + commandWindow;
+    commandFloor = nextTransaction;
+    return false;
+}
+
+Tick
+MemCtrl::readReturnDelay(const PacketPtr pkt)
+{
+    if (!dramSim2Axi)
+        return frontendLatency + backendLatency;
+
+    // DRAMInterface already charged RL + BL/2. Account for tCMD=1
+    // (MemoryController.cpp:196-202,489), then map the completion
+    // update back to the CPU tick. SimDRAM.v:206 registers R.valid.
+    const Tick hz = sim_clock::Frequency / commandWindow;
+    const Tick update = divCeil(curTick(), commandWindow) + 1;
+    const Tick cpu = static_cast<__uint128_t>(update) * frequency() / hz;
+    const Tick first = std::max(nextReadBeat, (cpu + 1) * clockPeriod());
+    nextReadBeat = first + divCeil(pkt->getSize(), 8U) * clockPeriod();
+    assert(first >= curTick());
+    return first - curTick();
+}
+
 Tick
 MemCtrl::doBurstAccess(MemPacket* mem_pkt, MemInterface* mem_intr)
 {
@@ -807,6 +889,7 @@ MemCtrl::doBurstAccess(MemPacket* mem_pkt, MemInterface* mem_intr)
     std::vector<MemPacketQueue>& queue = selQueue(mem_pkt->isRead());
     std::tie(cmd_at, mem_intr->nextBurstAt) =
             mem_intr->doBurstAccess(mem_pkt, mem_intr->nextBurstAt, queue);
+    commandFloor = 0;
 
     DPRINTF(MemCtrl, "Access to %#x, ready at %lld next burst at %lld.\n",
             mem_pkt->addr, mem_pkt->readyTime, mem_intr->nextBurstAt);
@@ -815,9 +898,24 @@ MemCtrl::doBurstAccess(MemPacket* mem_pkt, MemInterface* mem_intr)
     // conservative estimate of when we have to schedule the next
     // request to not introduce any unecessary bubbles. In most cases
     // we will wake up sooner than we have to.
-    mem_intr->nextReqTime = mem_intr->nextBurstAt - mem_intr->commandOffset();
+    mem_intr->nextReqTime = mem_intr->nextBurstAt -
+        std::min(mem_intr->nextBurstAt, mem_intr->commandOffset());
 
     // Update the common bus stats
+    if (dramSim2Axi) {
+        // Admission or refresh can reschedule arbitration without issuing
+        // a command. Count the actual burst, not each arbitration attempt.
+        const auto previous = mem_intr->writesThisTime ? WRITE : READ;
+        const auto current = mem_pkt->isRead() ? READ : WRITE;
+        recordTurnaroundStats(previous, current);
+        if (current == READ && mem_intr->writesThisTime) {
+            stats.wrPerTurnAround.sample(mem_intr->writesThisTime);
+            mem_intr->writesThisTime = 0;
+        } else if (current == WRITE && mem_intr->readsThisTime) {
+            stats.rdPerTurnAround.sample(mem_intr->readsThisTime);
+            mem_intr->readsThisTime = 0;
+        }
+    }
     if (mem_pkt->isRead()) {
         ++(mem_intr->readsThisTime);
         // Update latency stats
@@ -889,16 +987,31 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
         busStateNext = selectNextBusState();
     }
 
+    // DRAMSim2 MemoryController.cpp:493-559 converts transactions from
+    // one FIFO. Pick the older direction on every arbitration instead of
+    // applying the native split-queue write thresholds and batch sizes.
+    if (dramSim2Axi) {
+        const auto &reads = readQueue.front();
+        const auto &writes = writeQueue.front();
+        const bool write = !writes.empty() && (reads.empty() ||
+            writes.front()->entryTime < reads.front()->entryTime);
+        mem_intr->busStateNext = write ? WRITE : READ;
+    }
+    // Forward progress even if occupancy is below the write low watermark.
+    if (writeBeforeRead)
+        mem_intr->busStateNext = WRITE;
+
     // detect bus state change
     bool switched_cmd_type = (mem_intr->busState != mem_intr->busStateNext);
     // record stats
-    recordTurnaroundStats(mem_intr->busState, mem_intr->busStateNext);
+    if (!dramSim2Axi)
+        recordTurnaroundStats(mem_intr->busState, mem_intr->busStateNext);
 
     DPRINTF(MemCtrl, "QoS Turnarounds selected state %s %s\n",
             (mem_intr->busState==MemCtrl::READ)?"READ":"WRITE",
             switched_cmd_type?"[turnaround triggered]":"");
 
-    if (switched_cmd_type) {
+    if (!dramSim2Axi && switched_cmd_type) {
         if (mem_intr->busState == MemCtrl::READ) {
             DPRINTF(MemCtrl,
             "Switching to writes after %d reads with %d reads "
@@ -1004,6 +1117,8 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
 
             auto mem_pkt = *to_read;
 
+            if (waitForTransaction(*mem_pkt, next_req_event))
+                return;
             Tick cmd_at = doBurstAccess(mem_pkt, mem_intr);
 
             DPRINTF(MemCtrl,
@@ -1073,8 +1188,17 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
 
             // If we are changing command type, incorporate the minimum
             // bus turnaround delay
-            to_write = chooseNext((*queue),
-                    switched_cmd_type ? minReadToWriteDataGap() : 0, mem_intr);
+            if (writeBeforeRead) {
+                to_write = std::find_if(queue->begin(), queue->end(),
+                    [&](MemPacket *p) {
+                        return p->pseudoChannel == mem_intr->pseudoChannel &&
+                            burstAlign(p->addr, mem_intr) == *writeBeforeRead &&
+                            packetReady(p, mem_intr);
+                    });
+            } else {
+                to_write = chooseNext((*queue),
+                        switched_cmd_type ? minReadToWriteDataGap() : 0, mem_intr);
+            }
 
             if (to_write != queue->end()) {
                 write_found = true;
@@ -1094,6 +1218,8 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
 
         auto mem_pkt = *to_write;
 
+        if (waitForTransaction(*mem_pkt, next_req_event))
+            return;
         // sanity check
         assert(pktSizeCheck(mem_pkt, mem_intr));
 
@@ -1124,7 +1250,7 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
         bool below_threshold =
             mem_intr->writeQueueSize + minWritesPerSwitch < writeLowThreshold;
 
-        if (mem_intr->writeQueueSize == 0 ||
+        if (writeBeforeRead || mem_intr->writeQueueSize == 0 ||
             (below_threshold && drainState() != DrainState::Draining) ||
             (mem_intr->readQueueSize && mem_intr->writesThisTime >= minWritesPerSwitch) ||
             (mem_intr->readQueueSize && (nvmWriteBlock(mem_intr)))) {
@@ -1143,6 +1269,14 @@ MemCtrl::processNextReqEvent(MemInterface* mem_intr,
     if (!next_req_event.scheduled())
         schedule(next_req_event, std::max(mem_intr->nextReqTime, curTick()));
 
+    // doBurstAccess has reserved WR and updated the bank's rdAllowedAt.
+    // The retried RD therefore observes both the write and WR->RD timing.
+    if (writeBeforeRead && !isInWriteQueue.count(*writeBeforeRead)) {
+        DPRINTF(MemCtrl, "Retry read after scheduling write %#x\n",
+                *writeBeforeRead);
+        writeBeforeRead.reset();
+        port.sendRetryReq();
+    }
     if (retry_wr_req && mem_intr->writeQueueSize < writeBufferSize) {
         retry_wr_req = false;
         port.sendRetryReq();
@@ -1421,6 +1555,30 @@ MemCtrl::allIntfDrained() const
    // NVM: No outstanding NVM writes
    // NVM: All other queues verified as needed with calling logic
    return dram->allRanksDrained();
+}
+
+void
+MemCtrl::serialize(CheckpointOut &cp) const
+{
+    qos::MemCtrl::serialize(cp);
+    if (dramSim2Axi) {
+        // A rejected read is owned upstream. Never checkpoint between
+        // scheduling the matching write and returning its retry.
+        fatal_if(writeBeforeRead || commandFloor,
+                 "AXI transaction still active after drain");
+        SERIALIZE_SCALAR(nextTransaction);
+        SERIALIZE_SCALAR(nextReadBeat);
+    }
+}
+
+void
+MemCtrl::unserialize(CheckpointIn &cp)
+{
+    qos::MemCtrl::unserialize(cp);
+    if (dramSim2Axi) {
+        optParamIn(cp, "nextTransaction", nextTransaction, false);
+        optParamIn(cp, "nextReadBeat", nextReadBeat, false);
+    }
 }
 
 DrainState

@@ -171,6 +171,7 @@ class DRAMInterface(MemInterface):
     # time to exit power-down mode
     # Exit power-down to next valid command delay
     tXP = Param.Latency("0ns", "Power-up Delay")
+    tCKE = Param.Latency(Self.tCK, "Minimum time in power-down")
 
     # Exit Powerdown to commands requiring a locked DLL
     tXPDLL = Param.Latency("0ns", "Power-up Delay with locked DLL")

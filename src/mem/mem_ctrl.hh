@@ -47,6 +47,7 @@
 #define __MEM_CTRL_HH__
 
 #include <deque>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -293,6 +294,9 @@ class MemCtrl : public qos::MemCtrl
      */
     bool retryRdReq;
     bool retryWrReq;
+    const bool writeQueueForwarding;
+    // The requestor retains the read until the older burst is scheduled.
+    std::optional<Addr> writeBeforeRead;
 
     /**
      * Bunch of things requires to setup "events" in gem5
@@ -544,6 +548,12 @@ class MemCtrl : public qos::MemCtrl
      * command bandwidth
      */
     const Tick commandWindow;
+    const bool dramSim2Axi;
+    Tick commandFloor = 0;
+    Tick nextTransaction = 0;
+    Tick nextReadBeat = 0;
+    bool waitForTransaction(const MemPacket &pkt, Event &event);
+    Tick readReturnDelay(const PacketPtr pkt);
 
     /**
      * Till when must we wait before issuing next RD/WR burst?
@@ -677,6 +687,10 @@ class MemCtrl : public qos::MemCtrl
   public:
 
     MemCtrl(const MemCtrlParams &p);
+
+    bool usesDramSim2Axi() const { return dramSim2Axi; }
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
 
     /**
      * Ensure that all interfaced have drained commands

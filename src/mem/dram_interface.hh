@@ -364,6 +364,8 @@ class DRAMInterface : public MemInterface
          * @param ref_tick Tick for first refresh
          */
         void startup(Tick ref_tick);
+        Tick refreshDeadline() const { return refreshDueAt; }
+        Tick restoredRefreshAt = 0;
 
         /**
          * Stop the refresh events.
@@ -523,6 +525,7 @@ class DRAMInterface : public MemInterface
     const Tick tAAD;
     const Tick tXAW;
     const Tick tXP;
+    const Tick tCKE;
     const Tick tXS;
     const Tick clkResyncDelay;
     const bool dataClockSync;
@@ -673,6 +676,8 @@ class DRAMInterface : public MemInterface
      * Iterate through dram ranks and instantiate per rank startup routine
      */
     void startup() override;
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
 
     /**
      * Setup the rank based on packet received

@@ -646,7 +646,7 @@ DRAMInterface::DRAMInterface(const DRAMInterfaceParams &_p)
       tRP(_p.tRP), tRAS(_p.tRAS), tWR(_p.tWR), tRTP(_p.tRTP),
       tRFC(_p.tRFC), tREFI(_p.tREFI), tRRD(_p.tRRD), tRRD_L(_p.tRRD_L),
       tPPD(_p.tPPD), tAAD(_p.tAAD),
-      tXAW(_p.tXAW), tXP(_p.tXP), tXS(_p.tXS),
+      tXAW(_p.tXAW), tXP(_p.tXP), tCKE(_p.tCKE), tXS(_p.tXS),
       clkResyncDelay(_p.tBURST_MAX),
       dataClockSync(_p.data_clock_sync),
       burstInterleave(tBURST != tBURST_MIN),
@@ -788,6 +788,30 @@ DRAMInterface::init()
 }
 
 void
+DRAMInterface::serialize(CheckpointOut &cp) const
+{
+    MemInterface::serialize(cp);
+    // Drain closes banks and finishes REF. Keep the next nominal deadline
+    // so frequent checkpoints cannot indefinitely postpone refresh.
+    if (ctrl->usesDramSim2Axi()) {
+        for (auto *r : ranks)
+            paramOut(cp, csprintf("refreshDueAt%d", r->rank),
+                     r->refreshDeadline());
+    }
+}
+
+void
+DRAMInterface::unserialize(CheckpointIn &cp)
+{
+    MemInterface::unserialize(cp);
+    if (ctrl->usesDramSim2Axi()) {
+        for (auto *r : ranks)
+            optParamIn(cp, csprintf("refreshDueAt%d", r->rank),
+                       r->restoredRefreshAt, false);
+    }
+}
+
+void
 DRAMInterface::startup()
 {
     if (system()->isTimingMode()) {
@@ -795,7 +819,7 @@ DRAMInterface::startup()
         timeStampOffset = divCeil(curTick(), tCK);
 
         for (auto r : ranks) {
-            r->startup(curTick() + tREFI - tRP);
+            r->startup(curTick() + tREFI - (ctrl->usesDramSim2Axi() ? 0 : tRP));
         }
     }
 }
@@ -960,7 +984,8 @@ DRAMInterface::respondEvent(uint8_t rank)
     // track if this is the last packet before idling
     // and that there are no outstanding commands to this rank
     if (rank_ref.isQueueEmpty() && rank_ref.outstandingEvents == 0 &&
-        rank_ref.inRefIdleState() && enableDRAMPowerdown) {
+        rank_ref.inRefIdleState() && enableDRAMPowerdown &&
+        (!ctrl->usesDramSim2Axi() || rank_ref.pwrState == PWR_IDLE)) {
         // verify that there are no events scheduled
         assert(!rank_ref.activateEvent.scheduled());
         assert(!rank_ref.prechargeEvent.scheduled());
@@ -1169,7 +1194,22 @@ DRAMInterface::Rank::startup(Tick ref_tick)
 
     // kick off the refresh, and give ourselves enough time to
     // precharge
-    schedule(refreshEvent, ref_tick);
+    if (dram.ctrl->usesDramSim2Axi()) {
+        if (restoredRefreshAt) {
+            refreshDueAt = restoredRefreshAt;
+            restoredRefreshAt = 0;
+            schedule(refreshEvent, std::max(curTick(), refreshDueAt -
+                     std::min(refreshDueAt, dram.tXP)));
+            return;
+        }
+        refreshDueAt = ref_tick;
+        schedule(refreshEvent, ref_tick - dram.tXP);
+        if (dram.enableDRAMPowerdown && isQueueEmpty() &&
+            pwrState == PWR_IDLE && !outstandingEvents)
+            powerDownSleep(PWR_PRE_PDN, curTick());
+    } else {
+        schedule(refreshEvent, ref_tick);
+    }
 }
 
 void
@@ -1187,6 +1227,9 @@ DRAMInterface::Rank::suspend()
 bool
 DRAMInterface::Rank::isQueueEmpty() const
 {
+    if (dram.ctrl->usesDramSim2Axi())
+        return !readEntries && !writeEntries;
+
     // check commmands in Q based on current bus direction
     bool no_queued_cmds = (dram.ctrl->inReadBusState(true, &(this->dram))
                           && (readEntries == 0)) ||
@@ -1293,10 +1336,24 @@ DRAMInterface::Rank::processWriteDoneEvent()
 void
 DRAMInterface::Rank::processRefreshEvent()
 {
+    // DRAMSim2 MemoryController.cpp:265-280 wakes a sleeping rank tXP
+    // before the nominal deadline. Do not start draining an active rank
+    // at this warning, or shift future deadlines when an ACT delays REF.
+    const bool axi = dram.ctrl->usesDramSim2Axi();
+    if (axi && refreshState == REF_IDLE && curTick() < refreshDueAt) {
+        Tick issue = refreshDueAt;
+        if (inLowPowerState) {
+            scheduleWakeUpEvent(dram.tXP);
+            issue = std::max(issue, wakeUpAllowedAt + dram.tXP);
+        }
+        schedule(refreshEvent, issue);
+        return;
+    }
     // when first preparing the refresh, remember when it was due
     if ((refreshState == REF_IDLE) || (refreshState == REF_SREF_EXIT)) {
         // remember when the refresh is due
-        refreshDueAt = curTick();
+        if (!axi)
+            refreshDueAt = curTick();
 
         // proceed to drain
         refreshState = REF_DRAIN;
@@ -1457,7 +1514,7 @@ DRAMInterface::Rank::processRefreshEvent()
         } else {
             // At the moment, we sleep when the refresh ends and wait to be
             // woken up again if previously in a low-power state.
-            if (pwrStatePostRefresh != PWR_IDLE) {
+            if (!axi && pwrStatePostRefresh != PWR_IDLE) {
                 // power State should be power Refresh
                 assert(pwrState == PWR_REF);
                 DPRINTF(DRAMState, "Rank %d sleeping after refresh and was in "
@@ -1488,7 +1545,7 @@ DRAMInterface::Rank::processRefreshEvent()
         // refresh STM and therefore can always schedule next event.
         // Compensate for the delay in actually performing the refresh
         // when scheduling the next one
-        schedule(refreshEvent, refreshDueAt - dram.tRP);
+        schedule(refreshEvent, refreshDueAt - (axi ? dram.tXP : dram.tRP));
 
         DPRINTF(DRAMState, "Refresh done at %llu and next refresh"
                 " at %llu\n", curTick(), refreshDueAt);
@@ -1559,9 +1616,8 @@ DRAMInterface::Rank::powerDownSleep(PowerState pwr_state, Tick tick)
                 dram.tCK) - dram.timeStampOffset, rank);
     }
     // Ensure that we don't power-down and back up in same tick
-    // Once we commit to PD entry, do it and wait for at least 1tCK
-    // This could be replaced with tCKE if/when that is added to the model
-    wakeUpAllowedAt = tick + dram.tCK;
+    // Rank.cpp:346-387 enforces minimum residence before power-up.
+    wakeUpAllowedAt = tick + dram.tCKE;
 
     // Transitioning to a low power state, set flag
     inLowPowerState = true;
@@ -1736,7 +1792,8 @@ DRAMInterface::Rank::processPowerEvent()
         // exited PRE PD for refresh, with no pending commands
         // bypass auto-refresh and go straight to SREF, where memory
         // will issue refresh immediately upon entry
-        if (pwrStatePostRefresh == PWR_PRE_PDN && isQueueEmpty() &&
+        if (!dram.ctrl->usesDramSim2Axi() &&
+           pwrStatePostRefresh == PWR_PRE_PDN && isQueueEmpty() &&
            (dram.ctrl->drainState() != DrainState::Draining) &&
            (dram.ctrl->drainState() != DrainState::Drained) &&
            dram.enableDRAMPowerdown) {

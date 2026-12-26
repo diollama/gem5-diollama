@@ -89,6 +89,13 @@ class MemCtrl(QoSMemCtrl):
         16, "Minimum read bursts before switching to writes"
     )
 
+    write_queue_forwarding = Param.Bool(
+        True, "Serve covered reads from pending writes instead of issuing a read"
+    )
+    dramsim2_axi = Param.Bool(
+        False, "Use the TestChipIP AXI and DRAMSim2 clock boundaries"
+    )
+
     # scheduler, address map and page policy
     mem_sched_policy = Param.MemSched("frfcfs", "Memory scheduling policy")
 
