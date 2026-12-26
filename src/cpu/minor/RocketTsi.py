@@ -17,11 +17,13 @@ class RocketProbeDomain(L2XBar):
 
 
 class RocketTsiRP(RandomRP):
+    """Rocket I-cache or inclusive directory selector, with or without TSI."""
+
     type = "RocketTsiRP"
     cxx_class = "gem5::minor::RocketTsiRP"
     cxx_header = "cpu/minor/rocket_tsi.hh"
     instruction = Param.Bool(False, "Use the I-cache refill selector")
-    boot_rom = Param.Bool(False, "The hart fetches the waiting ROM line itself")
+    initial_state = Param.UInt16(1, "Initial nonzero replacement LFSR")
 
 
 class RocketL2Cache(Cache):
@@ -32,12 +34,14 @@ class RocketL2Cache(Cache):
 
 
 class RocketTsiCache(RocketL2Cache):
+    """Shared Rocket L2. Host loading and polling are optional."""
+
     type = "RocketTsiCache"
     cxx_class = "gem5::minor::RocketTsiCache"
     cxx_header = "cpu/minor/rocket_tsi.hh"
     cxx_exports = [PyBindMethod("htifCommand"), PyBindMethod("resumeHtif")]
     poll_port = RequestPort("Coherent TSI Get path on the shared L2 bus")
     tohost = Param.Addr(0, "HTIF mailbox from the loaded ELF, zero disables polling")
-    tsi_image = Param.String("Paired RTL ELF describing the host writes")
+    tsi_image = Param.String("", "Paired RTL ELF; empty disables host loading")
     boot_rom = Param.Bool(False, "Wait for ROM WFI and post MSIP after loading")
     replacement_policy = RocketTsiRP()

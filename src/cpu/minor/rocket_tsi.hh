@@ -38,6 +38,8 @@ class RocketTsiRP : public replacement_policy::Random
 
   public:
     explicit RocketTsiRP(const RocketTsiRPParams &p);
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
     void touch(const std::shared_ptr<replacement_policy::ReplacementData>
                &data) const override;
     ReplaceableEntry *getVictim(

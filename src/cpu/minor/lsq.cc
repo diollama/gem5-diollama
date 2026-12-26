@@ -63,6 +63,19 @@ RocketDCacheRP::RocketDCacheRP(const RocketDCacheRPParams &params)
     : replacement_policy::Random(params)
 {}
 
+void
+RocketDCacheRP::serialize(CheckpointOut &cp) const
+{
+    SERIALIZE_SCALAR(state);
+}
+
+void
+RocketDCacheRP::unserialize(CheckpointIn &cp)
+{
+    optParamIn(cp, "state", state, false);
+    fatal_if(!state, "Invalid Rocket D-cache replacement checkpoint");
+}
+
 ReplaceableEntry *
 RocketDCacheRP::getVictim(const ReplacementCandidates &candidates) const
 {

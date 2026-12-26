@@ -74,6 +74,8 @@ class RocketDCacheRP : public replacement_policy::Random
 
   public:
     explicit RocketDCacheRP(const RocketDCacheRPParams &params);
+    void serialize(CheckpointOut &cp) const override;
+    void unserialize(CheckpointIn &cp) override;
     ReplaceableEntry *getVictim(
         const ReplacementCandidates &candidates) const override;
     void reset(const std::shared_ptr<replacement_policy::ReplacementData>

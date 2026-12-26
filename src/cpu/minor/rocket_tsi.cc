@@ -56,12 +56,24 @@ RocketProbeDomain::recvTimingReq(PacketPtr pkt, PortID port)
 }
 
 RocketTsiRP::RocketTsiRP(const RocketTsiRPParams &p)
-    : replacement_policy::Random(p), instruction(p.instruction)
+    : replacement_policy::Random(p), instruction(p.instruction),
+      state(p.initial_state)
 {
-    // Before the MSIP, the waiting hart refills one boot ROM line.
-    // The ROM isn't in the semihosted address map.
-    if (instruction && !p.boot_rom)
-        advance();
+    fatal_if(!state, "Rocket replacement requires a nonzero LFSR");
+}
+
+void
+RocketTsiRP::serialize(CheckpointOut &cp) const
+{
+    SERIALIZE_SCALAR(state);
+}
+
+void
+RocketTsiRP::unserialize(CheckpointIn &cp)
+{
+    // Old checkpoints did not record a replacement phase.
+    optParamIn(cp, "state", state, false);
+    fatal_if(!state, "Invalid Rocket replacement checkpoint");
 }
 
 void
@@ -279,10 +291,14 @@ RocketTsiCache::loadRange(Addr addr, Addr size)
 void
 RocketTsiCache::startup()
 {
-    Cache::startup();
-    fatal_if(curTick() != 0 || blkSize != 64, "TSI requires a fresh 64B system");
+    RocketL2Cache::startup();
     fatal_if(bootRom != bool(tohost) || bool(tohost) != pollPort.isConnected(),
              "HTIF requires a connected poll port and a mailbox");
+    if (image.empty()) {
+        fatal_if(bootRom, "HTIF requires a TSI image");
+        return;
+    }
+    fatal_if(curTick() != 0 || blkSize != 64, "TSI requires a fresh 64B system");
     if (!bootRom) {
         loadImage();
         return;
