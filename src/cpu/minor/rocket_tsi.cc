@@ -25,7 +25,12 @@ namespace minor
 
 RocketProbeDomain::RocketProbeDomain(const RocketProbeDomainParams &p)
     : CoherentXBar(p), caches(p.caches)
-{}
+{
+    // InclusiveCache Scheduler.scala:164–169 and Directory.scala:89–110:
+    // one A request can enter the directory per cycle. Reserve the layer,
+    // not an extra latency on the winning request or on D-channel beats.
+    minRequestOccupancy = Cycles(1);
+}
 
 bool
 RocketProbeDomain::recvTimingReq(PacketPtr pkt, PortID port)

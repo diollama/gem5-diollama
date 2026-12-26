@@ -189,6 +189,10 @@ CoherentXBar::recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id)
 
     // determine how long to be crossbar layer is busy
     Tick packetFinishTime = clockEdge(headerLatency) + pkt->payloadDelay;
+    if (minRequestOccupancy && !pkt->isEviction() && !pkt->isWriteback() &&
+        pkt->needsResponse()) {
+        packetFinishTime = std::max(packetFinishTime, clockEdge(minRequestOccupancy));
+    }
 
     // is this the destination point for this packet? (e.g. true if
     // this xbar is the PoC for a cache maintenance operation to the

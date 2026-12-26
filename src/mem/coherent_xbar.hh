@@ -306,6 +306,9 @@ class CoherentXBar : public BaseXBar
     std::unique_ptr<Packet> pendingDelete;
 
     virtual bool recvTimingReq(PacketPtr pkt, PortID cpu_side_port_id);
+
+    /** Minimum request-layer occupancy, independent of data and responses. */
+    Cycles minRequestOccupancy = Cycles(0);
     bool recvTimingResp(PacketPtr pkt, PortID mem_side_port_id);
     void recvTimingSnoopReq(PacketPtr pkt, PortID mem_side_port_id);
     bool recvTimingSnoopResp(PacketPtr pkt, PortID cpu_side_port_id);
