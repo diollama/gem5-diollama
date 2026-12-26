@@ -720,7 +720,7 @@ class LSQ : public Named
     /** Is their space in the request queue to be able to push a request by
      *  issuing an isMemRef instruction */
     bool canRequest();
-    bool rawPending(ThreadID tid) const;
+    bool rawPending(const InstId &id) const;
     bool rawNack(LSQRequestPtr req) const { return req == raw; }
     bool waitingForGrant() const;
     bool publishStore(LSQRequestPtr request);

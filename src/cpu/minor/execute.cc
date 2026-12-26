@@ -805,7 +805,7 @@ Execute::issue(ThreadID thread_id)
                 *inst, thread.streamSeqNum);
             issued = true;
             discarded = true;
-        } else if (lsq.rawPending(thread_id) &&
+        } else if (lsq.rawPending(inst->id) &&
                    (thread.killed.size() >= 2 || inst->isNoCostInst() ||
                     inst->isFault() || inst->staticInst->isFullMemBarrier())) {
             break;
@@ -964,7 +964,7 @@ Execute::issue(ThreadID thread_id)
                     {
                         DPRINTF(MinorExecute, "Can't issue inst: %s yet\n",
                             *inst);
-                    } else if (lsq.rawPending(thread_id)) {
+                    } else if (lsq.rawPending(inst->id)) {
                         // ID can still fire before WB redirects. S1 nack
                         // kills this slot before EX can touch the D$.
                         DPRINTF(MinorExecute, "Issuing inst: %s killed by "

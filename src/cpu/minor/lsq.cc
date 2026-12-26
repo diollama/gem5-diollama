@@ -1094,9 +1094,12 @@ LSQ::canRequest()
 }
 
 bool
-LSQ::rawPending(ThreadID tid) const
+LSQ::rawPending(const InstId &id) const
 {
-    return raw && raw->inst->id.threadId == tid;
+    // A discarded load's response clears the killed window without
+    // replaying it. Never enqueue instructions from its redirect target.
+    return raw && raw->inst->id.threadId == id.threadId &&
+        raw->inst->id.streamSeqNum == id.streamSeqNum;
 }
 
 bool
