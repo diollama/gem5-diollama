@@ -1726,6 +1726,28 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                 FUPipeline *fu = funcUnits[head_mem_ref_inst->fuIndex];
                 const MinorDynInstPtr &fu_inst = fu->front().inst;
 
+                // RocketCore.scala:572,599-601,977: a MEM redirect kills
+                // the younger EX access. A WB producer may still precede
+                // the branch here. Retire it first; the transfer-only pass
+                // then sees the branch's committed operands this cycle.
+                auto redirectPending = [&] {
+                    if (!rocketMemory || !rocketPredictor || cpu.numThreads != 1)
+                        return false;
+                    const auto &pending = *ex_info.inFlightInsts;
+                    for (unsigned i = 0; i < pending.occupiedSpace(); ++i) {
+                        const auto &older = pending.at(i).inst;
+                        if (older == fu_inst)
+                            break;
+                        if (!older->triedToPredict || older->isFault() ||
+                            !instIsRightStream(older) ||
+                            !older->staticInst->isControl())
+                            continue;
+                        if (i || redirectTarget(older, cpu.getContext(thread_id)))
+                            return true;
+                    }
+                    return false;
+                };
+
                 /* Use this, possibly out of order, inst as the one
                  *  to 'commit'/send to the LSQ */
                 if (!fu_inst->isBubble() &&
@@ -1736,18 +1758,7 @@ Execute::commit(ThreadID thread_id, bool only_commit_microops, bool discard,
                     (head_exec_seq_num > fu_inst->instToWaitFor ||
                      (rocketMemory && rocketPredictor && cpu.numThreads == 1 &&
                       canForwardAlu(inst, fu_inst))) &&
-                    // RocketCore.scala:572,599-601,977: a MEM redirect
-                    // kills the following EX request in S1. Classic
-                    // misses cannot be withdrawn after sendTimingReq.
-                    // Match memRedirect(): only the oldest live control
-                    // can resolve with committed operands. The scalar
-                    // commit loop reloads the head after each retirement,
-                    // including the transfer-only pass. A deeper branch
-                    // cannot redirect yet; do not predict its outcome here.
-                    !(rocketMemory && rocketPredictor && cpu.numThreads == 1 &&
-                      inst != fu_inst && inst->triedToPredict &&
-                      instIsRightStream(inst) && !inst->isFault() &&
-                      redirectTarget(inst, cpu.getContext(thread_id))))
+                    !redirectPending())
                 {
                     DPRINTF(MinorExecute, "Issuing mem ref early"
                         " inst: %s instToWaitFor: %d\n",

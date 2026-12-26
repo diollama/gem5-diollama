@@ -501,6 +501,9 @@ class Queue : public Named, public Reservable
 
     const ElemType &front() const { return queue.front(); }
 
+    /** Inspect an in-flight entry without removing or modifying it. */
+    const ElemType &at(unsigned int index) const { return queue.at(index); }
+
     /** Pop the head item.  Like std::queue::pop */
     void pop() { queue.pop_front(); }
 
