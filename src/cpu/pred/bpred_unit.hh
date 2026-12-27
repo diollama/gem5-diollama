@@ -96,6 +96,8 @@ class BPredUnit : public SimObject
                    Addr start, Addr link, bool call);
     void killedPacket(ThreadID tid, InstSeqNum sn, Addr packet);
     void discardAcceptedPackets(ThreadID tid);
+    /** Return both Rocket tables, the RAS and the history to reset. */
+    void restartRocket();
     void clearPacket(InstSeqNum sn, const PCStateBase &next, StaticInstPtr op);
     void recordDirection(ThreadID tid, InstSeqNum sn, bool taken);
 

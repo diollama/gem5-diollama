@@ -21,6 +21,21 @@ RocketBTB::memInvalidate()
     active.reset();
 }
 
+void
+RocketBTB::restart()
+{
+    entries = {};
+    active.reset();
+    pages = {};
+    pageValid.reset();
+    nextPage = plru = 0;
+    s1Touch = registeredTouch = ~0U;
+    scans.clear();
+    redirect = MaxAddr;
+    readWay = Ways;
+    readTarget.reset();
+}
+
 unsigned
 RocketBTB::findPage(Addr pc) const
 {

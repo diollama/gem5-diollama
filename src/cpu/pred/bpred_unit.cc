@@ -518,6 +518,20 @@ BPredUnit::predict(const StaticInstPtr &inst, const InstSeqNum &seqNum,
 
 
 void
+BPredUnit::restartRocket()
+{
+    discardAcceptedPackets(0);
+    auto *rocket = dynamic_cast<RocketBTB *>(btb);
+    auto *bht = dynamic_cast<RocketBHT *>(cPred);
+    fatal_if(!rocketPackets || !rocket || !bht || !ras ||
+             predHist.size() != 1 || !predHist[0].empty(),
+             "Only an idle single-thread Rocket predictor can restart");
+    rocket->restart();
+    bht->restart();
+    ras->reset();
+}
+
+void
 BPredUnit::discardAcceptedPackets(ThreadID tid)
 {
     auto *rocket = dynamic_cast<RocketBTB *>(btb);

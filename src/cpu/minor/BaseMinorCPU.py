@@ -46,13 +46,17 @@ from m5.objects.ReplacementPolicies import RandomRP
 from m5.objects.TimingExpr import TimingExpr
 from m5.params import *
 from m5.proxy import *
-from m5.SimObject import SimObject
+from m5.SimObject import (
+    PyBindMethod,
+    SimObject,
+)
 
 
 class RocketDCacheRP(RandomRP):
     type = "RocketDCacheRP"
     cxx_header = "cpu/minor/lsq.hh"
     cxx_class = "gem5::minor::RocketDCacheRP"
+    cxx_exports = [PyBindMethod("restart")]
 
 
 class RocketDCache(Cache):
@@ -61,6 +65,7 @@ class RocketDCache(Cache):
     type = "RocketDCache"
     cxx_header = "cpu/minor/lsq.hh"
     cxx_class = "gem5::minor::RocketDCache"
+    cxx_exports = [PyBindMethod("restart")]
     replacement_policy = RocketDCacheRP()
     release_beat_bytes = Param.Unsigned(
         0, "ReleaseData bytes per beat; zero models only the port handoff"
@@ -325,6 +330,11 @@ class BaseMinorCPU(BaseCPU):
     type = "BaseMinorCPU"
     cxx_header = "cpu/minor/cpu.hh"
     cxx_class = "gem5::MinorCPU"
+    cxx_exports = [
+        PyBindMethod("exitBefore"),
+        PyBindMethod("restartHistory"),
+        PyBindMethod("physical"),
+    ]
 
     @classmethod
     def memory_mode(cls):

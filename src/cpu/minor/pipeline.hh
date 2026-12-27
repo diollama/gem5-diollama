@@ -123,6 +123,8 @@ class Pipeline : public Ticked
 
     void drainResume();
 
+    void restartHistory() { fetch2.restartHistory(); }
+
     /** Test to see if the CPU is drained */
     bool isDrained();
 

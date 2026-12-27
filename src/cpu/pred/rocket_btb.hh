@@ -17,6 +17,7 @@ class RocketBTB : public BranchTargetBuffer
     static constexpr unsigned Ways = 28;
     explicit RocketBTB(const RocketBTBParams &p);
     void memInvalidate() override;
+    void restart();
     bool valid(ThreadID tid, Addr pc) override;
     const StaticInstPtr getInst(ThreadID tid, Addr pc) override;
     const BTBLookupResult lookup(ThreadID tid, Addr pc, BranchType type) override;

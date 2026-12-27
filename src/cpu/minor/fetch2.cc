@@ -351,6 +351,19 @@ Fetch2::invalidatePacket(const MinorDynInstPtr &inst)
 }
 
 void
+Fetch2::restartHistory()
+{
+    auto &thread = fetchInfo[0];
+    thread.inputIndex = 0;
+    thread.havePC = false;
+    thread.scans.clear();
+    thread.nextHalf = MaxAddr;
+    thread.lowHalf = 0;
+    thread.wrongPath = false;
+    branchPredictor.restartRocket();
+}
+
+void
 Fetch2::resolveBranch(const BranchData &branch_inp)
 {
     /* React to branches from Execute to update local branch prediction

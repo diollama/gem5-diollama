@@ -74,6 +74,7 @@ class RocketDCacheRP : public replacement_policy::Random
 
   public:
     explicit RocketDCacheRP(const RocketDCacheRPParams &params);
+    void restart() { state = 1; }
     void serialize(CheckpointOut &cp) const override;
     void unserialize(CheckpointIn &cp) override;
     ReplaceableEntry *getVictim(
@@ -100,6 +101,8 @@ class RocketDCache : public Cache
 
   public:
     explicit RocketDCache(const RocketDCacheParams &params);
+    /** End the probe protection of the last grant. */
+    void restart() { probeReady = grantLine = 0; grantSecure = false; }
     void serialize(CheckpointOut &cp) const override;
     void unserialize(CheckpointIn &cp) override;
     bool blocksProbe(const PacketPtr pkt, const Port &source);

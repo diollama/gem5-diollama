@@ -28,6 +28,7 @@ class RocketProbeDomain : public CoherentXBar
 
   public:
     explicit RocketProbeDomain(const RocketProbeDomainParams &p);
+    void restart() { snoopFilter->clear(); }
 };
 
 class RocketTsiRP : public replacement_policy::Random
@@ -38,6 +39,7 @@ class RocketTsiRP : public replacement_policy::Random
 
   public:
     explicit RocketTsiRP(const RocketTsiRPParams &p);
+    void restart() { state = 1; }
     void serialize(CheckpointOut &cp) const override;
     void unserialize(CheckpointIn &cp) override;
     void touch(const std::shared_ptr<replacement_policy::ReplacementData>
@@ -59,6 +61,9 @@ class RocketL2Cache : public Cache
 
   public:
     explicit RocketL2Cache(const RocketL2CacheParams &p);
+    /** Read a line in zero time if it is missing, only while drained.
+     *  @return whether the line was already present */
+    bool hold(Addr line);
 };
 
 class RocketTsiCache : public RocketL2Cache

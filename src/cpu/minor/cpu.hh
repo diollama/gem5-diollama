@@ -90,6 +90,9 @@ class MinorCPU : public BaseCPU
 
     Random::RandomPtr rng = Random::genRandom();
 
+    /** Armed by exitBefore() */
+    std::unique_ptr<PCEvent> stopEvent;
+
   public:
     /** Activity recording for pipeline.  This belongs to Pipeline but
      *  stages will access it through the CPU as the MinorCPU object
@@ -161,6 +164,15 @@ class MinorCPU : public BaseCPU
      *  is complete and set its drainState */
     void signalDrainDone();
     void memWriteback() override;
+
+    /** Leave the simulation loop once, before the instruction at pc
+     *  commits. */
+    void exitBefore(Addr pc);
+    /** Forget the Rocket predictor and packet history of a drained CPU
+     *  that exitBefore(pc) stopped. */
+    void restartHistory(Addr pc);
+    /** SE page table or, in machine mode, the address itself. */
+    Addr physical(Addr va) const;
 
     /** Switching interface from BaseCPU */
     void switchOut() override;

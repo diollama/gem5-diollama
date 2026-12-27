@@ -43,9 +43,33 @@
 #include "debug/Drain.hh"
 #include "debug/MinorCPU.hh"
 #include "debug/Quiesce.hh"
+#include "sim/process.hh"
+#include "sim/sim_exit.hh"
 
 namespace gem5
 {
+
+namespace
+{
+
+/** The PC is checked every cycle until its instruction commits. */
+class StopEvent : public PCEvent
+{
+    bool seen = false;
+
+  public:
+    using PCEvent::PCEvent;
+
+    void
+    process(ThreadContext *) override
+    {
+        if (!seen)
+            exitSimulationLoopClassic("rocket start pc");
+        seen = true;
+    }
+};
+
+} // anonymous namespace
 
 MinorCPU::MinorCPU(const BaseMinorCPUParams &params) :
     BaseCPU(params),
@@ -226,6 +250,34 @@ void
 MinorCPU::memWriteback()
 {
     DPRINTF(Drain, "MinorCPU memWriteback\n");
+}
+
+void
+MinorCPU::exitBefore(Addr pc)
+{
+    stopEvent = std::make_unique<StopEvent>(
+        &threads[0]->pcEventQueue, name() + ".stop", pc);
+}
+
+void
+MinorCPU::restartHistory(Addr pc)
+{
+    fatal_if(numThreads != 1 || !pipeline->isDrained(),
+             "Rocket history restart needs one drained thread");
+    fatal_if(threads[0]->pcState().instAddr() != pc,
+             "Rocket history restart missed %#x", pc);
+    stopEvent.reset();
+    pipeline->restartHistory();
+}
+
+Addr
+MinorCPU::physical(Addr va) const
+{
+    Addr pa = va;
+    fatal_if(!FullSystem &&
+             !threads[0]->getProcessPtr()->pTable->translate(va, pa),
+             "No page for %#x", va);
+    return pa;
 }
 
 void

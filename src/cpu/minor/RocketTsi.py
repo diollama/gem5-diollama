@@ -13,6 +13,7 @@ class RocketProbeDomain(L2XBar):
     type = "RocketProbeDomain"
     cxx_header = "cpu/minor/rocket_tsi.hh"
     cxx_class = "gem5::minor::RocketProbeDomain"
+    cxx_exports = [PyBindMethod("restart")]
     caches = VectorParam.RocketDCache([], "Rocket data caches on this bus")
 
 
@@ -22,6 +23,7 @@ class RocketTsiRP(RandomRP):
     type = "RocketTsiRP"
     cxx_class = "gem5::minor::RocketTsiRP"
     cxx_header = "cpu/minor/rocket_tsi.hh"
+    cxx_exports = [PyBindMethod("restart")]
     instruction = Param.Bool(False, "Use the I-cache refill selector")
     initial_state = Param.UInt16(1, "Initial nonzero replacement LFSR")
 
@@ -30,6 +32,7 @@ class RocketL2Cache(Cache):
     type = "RocketL2Cache"
     cxx_class = "gem5::minor::RocketL2Cache"
     cxx_header = "cpu/minor/rocket_tsi.hh"
+    cxx_exports = [PyBindMethod("hold")]
     clean_copies = Param.Bool(False, "Keep L2 dirty ownership on shared reads")
 
 

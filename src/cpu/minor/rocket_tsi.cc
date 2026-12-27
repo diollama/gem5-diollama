@@ -161,6 +161,25 @@ RocketL2Cache::satisfyRequest(PacketPtr pkt, CacheBlk *blk,
     Cache::satisfyRequest(pkt, blk, deferred_response, pending_downgrade);
 }
 
+bool
+RocketL2Cache::hold(Addr line)
+{
+    fatal_if(!mshrQueue.isEmpty() || !writeBuffer.isEmpty(),
+             "%s must be drained", name());
+    const CacheBlk::KeyType key{line, false};
+    if (tags->findBlock(key))
+        return true;
+    Packet pkt(std::make_shared<Request>(line, blkSize, 0,
+                                         Request::funcRequestorId),
+               MemCmd::ReadReq);
+    pkt.allocate();
+    recvAtomic(&pkt);
+    // The fill is stamped with a memory delay that nobody waited for.
+    if (auto *blk = tags->findBlock(key))
+        blk->setWhenReady(curTick());
+    return false;
+}
+
 RocketTsiCache::RocketTsiCache(const RocketTsiCacheParams &p)
     : RocketL2Cache(p), image(p.tsi_image), bootRom(p.boot_rom),
       tohost(p.tohost), pollPort(this, system),

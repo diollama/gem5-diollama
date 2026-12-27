@@ -211,6 +211,9 @@ class SnoopFilter : public SimObject
 
     virtual void regStats();
 
+    /** Forget every holder. The caches above must already be empty. */
+    void clear();
+
   protected:
 
     /**

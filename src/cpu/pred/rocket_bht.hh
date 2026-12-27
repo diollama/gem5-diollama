@@ -16,6 +16,11 @@ class RocketBHT : public ConditionalPredictor
   public:
     explicit RocketBHT(const RocketBHTParams &p);
     void usePacketTiming() { packetTiming = true; }
+    void restart()
+    {
+        table.reset();
+        history.assign(history.size(), {});
+    }
     void forwardTarget(ThreadID tid, Addr target);
     void discardAccepted(ThreadID tid, void *&state);
     bool packetTaken(ThreadID tid, Addr packet) const;

@@ -409,6 +409,15 @@ SnoopFilter::SnoopFilterStats::SnoopFilterStats(statistics::Group *parent)
 {}
 
 void
+SnoopFilter::clear()
+{
+    for ([[maybe_unused]] const auto &[line, item] : cachedLocations)
+        panic_if(item.requested.any(), "Snoop filter entry %#x in use", line);
+    cachedLocations.clear();
+    reqLookupResult.it = cachedLocations.end();
+}
+
+void
 SnoopFilter::regStats()
 {
     SimObject::regStats();

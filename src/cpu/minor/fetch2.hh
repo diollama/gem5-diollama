@@ -237,6 +237,7 @@ class Fetch2 : public Named
                                      packet);
     }
     void invalidatePacket(const MinorDynInstPtr &inst);
+    void restartHistory();
 
     void minorTrace() const;
 
